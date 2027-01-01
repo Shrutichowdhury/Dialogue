@@ -4,6 +4,8 @@ import gc
 import os
 import re
 import json
+import uuid
+import shutil
 import time
 import wave
 import asyncio
@@ -356,53 +358,316 @@ def synthesize_cue(
         "sample_rate": sr,
     }
 
-def mix_master_wav(cues: list, speaker_cfg: dict = None, out_path: str = MASTER_WAV_PATH):
+def mix_master_wav(
+    cues: list,
+    speaker_cfg: dict = None,
+    out_path: str = MASTER_WAV_PATH,
+    cues_dir: str = None,
+    progress_cb=None,
+):
+    """Unlimited-duration chunked disk-streaming stereo mixer (<2 MB RAM even for 10+ hours)."""
     speaker_cfg = speaker_cfg or {}
+    cues_dir = cues_dir or CUES_DIR
     if not cues:
         raise ValueError("No cues provided to mix.")
-    max_end_ms = max(c["end_ms"] for c in cues) + 500
-    loaded = []
+
+    entries = []
+    max_end_samples = 0
     for c in cues:
-        p = os.path.join(CUES_DIR, f"cue_{c['id']}.wav")
-        if not os.path.exists(p):
+        path = os.path.join(cues_dir, f"cue_{c['id']}.wav")
+        if not os.path.exists(path):
             continue
-        wav, sr = sf.read(p, dtype="float32")
-        if wav.ndim > 1:
-            wav = wav.mean(axis=1)
-        if sr != SAMPLE_RATE:
-            wav = librosa.resample(wav, orig_sr=sr, target_sr=SAMPLE_RATE)
-        end_ms = int((int(c["start_ms"] / 1000.0 * SAMPLE_RATE) + len(wav)) / SAMPLE_RATE * 1000) + 300
-        max_end_ms = max(max_end_ms, end_ms)
-        loaded.append((c, wav))
+        try:
+            info = sf.info(path)
+        except Exception:
+            continue
+        dur_samples = int(round(info.frames * (SAMPLE_RATE / float(info.samplerate)))) if info.samplerate != SAMPLE_RATE else int(info.frames)
+        if dur_samples <= 0:
+            continue
+        s_pos = max(0, int(round(c["start_ms"] / 1000.0 * SAMPLE_RATE)))
+        e_pos = s_pos + dur_samples
+        slot_end = int(round((c["end_ms"] + 500) / 1000.0 * SAMPLE_RATE))
+        max_end_samples = max(max_end_samples, e_pos + int(0.3 * SAMPLE_RATE), slot_end)
 
-    total_samples = int(max_end_ms / 1000.0 * SAMPLE_RATE)
-    master = np.zeros((total_samples, 2), dtype=np.float32)
-
-    for c, wav in loaded:
         sp = speaker_cfg.get(c["voice"], DEFAULT_SPEAKER_PRESETS.get(c["voice"], {}))
         pan = float(sp.get("pan", 0.0))
-        gain = float(sp.get("gain", 1.0))
+        gain = float(sp.get("gain", 1.0)) * 0.85  # Headroom prevents clipping without needing a 2-pass RAM buffer
         angle = (pan + 1.0) * (np.pi / 4.0)
         g_l = float(np.cos(angle)) * gain
         g_r = float(np.sin(angle)) * gain
-        s_idx = max(0, int(c["start_ms"] / 1000.0 * SAMPLE_RATE))
-        e_idx = min(total_samples, s_idx + len(wav))
-        seg = wav[: e_idx - s_idx]
-        master[s_idx:e_idx, 0] += seg * g_l
-        master[s_idx:e_idx, 1] += seg * g_r
+        entries.append((s_pos, e_pos, path, g_l, g_r, int(info.samplerate)))
 
-    peak = float(np.max(np.abs(master))) if master.size else 1.0
-    if peak > 1e-5:
-        master = master * (0.891 / peak)
+    if not entries:
+        raise ValueError("No synthesized cue audio files found to mix.")
 
-    sf.write(out_path, master, SAMPLE_RATE, subtype="PCM_16")
+    entries.sort(key=lambda x: x[0])
+    total_samples = max(max_end_samples, 1)
+    chunk_samples = SAMPLE_RATE * 10  # 10-second stereo float32 buffer (~1.7 MB RAM)
+    total_chunks = max(1, (total_samples + chunk_samples - 1) // chunk_samples)
+
+    tmp_out = out_path + ".tmp"
+    active = []
+    next_idx = 0
+    num_entries = len(entries)
+
+    with sf.SoundFile(tmp_out, mode="w", samplerate=SAMPLE_RATE, channels=2, subtype="PCM_16", format="WAV") as out_f:
+        for ch_i, ch_start in enumerate(range(0, total_samples, chunk_samples)):
+            ch_end = min(total_samples, ch_start + chunk_samples)
+            ch_len = ch_end - ch_start
+            buf = np.zeros((ch_len, 2), dtype=np.float32)
+
+            while next_idx < num_entries and entries[next_idx][0] < ch_end:
+                active.append(entries[next_idx])
+                next_idx += 1
+
+            still_active = []
+            for item in active:
+                s_pos, e_pos, path, g_l, g_r, orig_sr = item
+                if e_pos <= ch_start:
+                    continue
+                still_active.append(item)
+                ov_start = max(ch_start, s_pos)
+                ov_end = min(ch_end, e_pos)
+                ov_len = ov_end - ov_start
+                if ov_len <= 0:
+                    continue
+                try:
+                    if orig_sr == SAMPLE_RATE:
+                        with sf.SoundFile(path, mode="r") as cf:
+                            cf.seek(ov_start - s_pos)
+                            seg = cf.read(ov_len, dtype="float32", always_2d=False)
+                    else:
+                        wav, sr_read = sf.read(path, dtype="float32")
+                        if wav.ndim > 1:
+                            wav = wav.mean(axis=1)
+                        wav = librosa.resample(wav, orig_sr=sr_read, target_sr=SAMPLE_RATE)
+                        seg = wav[ov_start - s_pos : ov_end - s_pos]
+                    if seg.ndim > 1:
+                        seg = seg.mean(axis=1)
+                    if seg.size == 0:
+                        continue
+                    b0 = ov_start - ch_start
+                    b1 = b0 + min(ov_len, len(seg))
+                    seg = seg[: b1 - b0]
+                    buf[b0:b1, 0] += seg * g_l
+                    buf[b0:b1, 1] += seg * g_r
+                except Exception:
+                    continue
+            active = still_active
+
+            # Soft-limiter keeps peaks clean without allocating full track in memory
+            np.tanh(buf, out=buf)
+            out_f.write(buf)
+
+            if progress_cb and (ch_i % 2 == 0 or ch_i == total_chunks - 1):
+                progress_cb((ch_i + 1) / float(total_chunks))
+
+    os.replace(tmp_out, out_path)
     return {
         "path": out_path,
         "duration_ms": int(total_samples / SAMPLE_RATE * 1000),
         "sample_rate": SAMPLE_RATE,
         "channels": 2,
-        "cues_mixed": len(loaded),
+        "cues_mixed": num_entries,
     }
+
+
+# -------------------------------------------------------------------------
+# 3B. Persistent Background Job Manager (Survives Tab Switch / Tab Close)
+# -------------------------------------------------------------------------
+JOBS_DIR = os.path.abspath("render_jobs")
+os.makedirs(JOBS_DIR, exist_ok=True)
+_JOBS_LOCK = threading.Lock()
+_JOB_CANCEL_EVENTS: Dict[str, threading.Event] = {}
+_LATEST_JOB_FILE = os.path.join(JOBS_DIR, "latest_job.json")
+
+def _atomic_write_json(path: str, data: dict):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+def _job_dir(job_id: str) -> str:
+    safe = re.sub(r"[^a-zA-Z0-9_-]+", "", job_id)
+    return os.path.join(JOBS_DIR, safe)
+
+def _read_job_state(job_id: str) -> dict:
+    p = os.path.join(_job_dir(job_id), "state.json")
+    if not os.path.exists(p):
+        return None
+    with open(p, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def _write_job_state(job_id: str, state: dict):
+    d = _job_dir(job_id)
+    os.makedirs(d, exist_ok=True)
+    state["updated_at"] = time.time()
+    _atomic_write_json(os.path.join(d, "state.json"), state)
+    _atomic_write_json(_LATEST_JOB_FILE, {"job_id": job_id, "updated_at": state["updated_at"]})
+
+def _cleanup_old_jobs(keep_job_id: str):
+    """Keep disk usage low on Render Free while keeping the latest job downloadable."""
+    try:
+        for name in os.listdir(JOBS_DIR):
+            full = os.path.join(JOBS_DIR, name)
+            if name == keep_job_id or name == "latest_job.json" or not os.path.isdir(full):
+                continue
+            st = _read_job_state(name)
+            if st and st.get("status") in ("running", "mixing", "queued"):
+                continue
+            shutil.rmtree(full, ignore_errors=True)
+    except Exception:
+        pass
+
+def _run_background_job(job_id: str, cues: list, speakers: dict, auto_fit: bool):
+    jdir = _job_dir(job_id)
+    j_cues_dir = os.path.join(jdir, "cues")
+    j_master = os.path.join(jdir, "master.wav")
+    os.makedirs(j_cues_dir, exist_ok=True)
+    cancel_evt = _JOB_CANCEL_EVENTS[job_id]
+
+    t_start = time.time()
+    total = len(cues)
+    durations = []
+    est_per_cue = 2.6
+    est_mix = max(2.0, (max(c["end_ms"] for c in cues) / 1000.0) / 120.0 * 3.0)
+
+    state = {
+        "job_id": job_id,
+        "status": "running",
+        "percent": 1,
+        "total": total,
+        "completed": 0,
+        "current_index": 1,
+        "current_voice": cues[0]["voice"] if cues else "",
+        "stage": f"Starting background render ({total} cues)...",
+        "elapsed_sec": 0.0,
+        "eta_sec": round(total * est_per_cue + est_mix, 1),
+        "master_ready": False,
+        "master": None,
+        "error": None,
+        "failed_cues": 0,
+        "total_duration_ms": int(max(c["end_ms"] for c in cues)) if cues else 0,
+    }
+    _write_job_state(job_id, state)
+
+    try:
+        for idx, c in enumerate(cues, start=1):
+            if cancel_evt.is_set():
+                state["status"] = "cancelled"
+                state["stage"] = f"Cancelled at cue {idx - 1} of {total}."
+                state["eta_sec"] = 0.0
+                state["elapsed_sec"] = round(time.time() - t_start, 2)
+                _write_job_state(job_id, state)
+                return
+
+            avg = (sum(durations[-25:]) / len(durations[-25:])) if durations else est_per_cue
+            state["current_index"] = idx
+            state["current_voice"] = c["voice"]
+            state["stage"] = f"Generating cue #{idx} of {total} ({c['voice']})..."
+            state["percent"] = max(1, int(((idx - 1) / total) * 88))
+            state["elapsed_sec"] = round(time.time() - t_start, 2)
+            state["eta_sec"] = round((total - idx + 1) * avg + est_mix, 1)
+            _write_job_state(job_id, state)
+
+            c_t0 = time.time()
+            sp = speakers.get(c["voice"], {})
+            slot_ms = max(250, c["end_ms"] - c["start_ms"])
+            out_cue = os.path.join(j_cues_dir, f"cue_{c['id']}.wav")
+
+            meta = None
+            last_err = None
+            for attempt in range(2):
+                try:
+                    meta = synthesize_cue(
+                        cue_id=c["id"],
+                        text=c["text"],
+                        speaker_name=c["voice"],
+                        voice_id=str(sp.get("voice_id", "")),
+                        speed=float(sp.get("speed", 1.0)),
+                        pitch_shift=float(sp.get("pitch_shift", 0.0)),
+                        slot_ms=slot_ms,
+                        auto_fit=auto_fit,
+                        out_path=out_cue,
+                    )
+                    break
+                except Exception as err:
+                    last_err = err
+                    time.sleep(0.5 * (attempt + 1))
+
+            if meta is None:
+                # Never kill a 1+ hour job because of one single transient cue error
+                state["failed_cues"] = state.get("failed_cues", 0) + 1
+                print(f"[Job {job_id} skipped cue {c['id']}: {last_err}]")
+            else:
+                durations.append(max(0.15, time.time() - c_t0))
+
+            state["completed"] = idx
+            avg = (sum(durations[-25:]) / len(durations[-25:])) if durations else est_per_cue
+            state["percent"] = int((idx / total) * 88)
+            state["elapsed_sec"] = round(time.time() - t_start, 2)
+            state["eta_sec"] = round((total - idx) * avg + est_mix, 1)
+            state["stage"] = f"Completed cue #{idx} of {total} ({c['voice']})"
+            _write_job_state(job_id, state)
+
+            if idx % 20 == 0:
+                gc.collect()
+
+        if cancel_evt.is_set():
+            state["status"] = "cancelled"
+            state["stage"] = "Cancelled before mixing."
+            state["eta_sec"] = 0.0
+            _write_job_state(job_id, state)
+            return
+
+        state["status"] = "mixing"
+        state["stage"] = "Streaming stereo Master WAV to disk..."
+        state["percent"] = 89
+        state["elapsed_sec"] = round(time.time() - t_start, 2)
+        state["eta_sec"] = round(est_mix, 1)
+        _write_job_state(job_id, state)
+
+        def _mix_cb(frac):
+            pct = 89 + int(frac * 10)
+            rem = max(0.5, (1.0 - frac) * est_mix)
+            state["percent"] = min(99, pct)
+            state["elapsed_sec"] = round(time.time() - t_start, 2)
+            state["eta_sec"] = round(rem, 1)
+            state["stage"] = f"Mixing stereo Master WAV ({int(frac * 100)}%)..."
+            _write_job_state(job_id, state)
+
+        master = mix_master_wav(cues, speaker_cfg=speakers, out_path=j_master, cues_dir=j_cues_dir, progress_cb=_mix_cb)
+
+        # Also update default MASTER_WAV_PATH pointer safely via copy/replace
+        try:
+            shutil.copyfile(j_master, MASTER_WAV_PATH + ".tmp")
+            os.replace(MASTER_WAV_PATH + ".tmp", MASTER_WAV_PATH)
+        except Exception:
+            pass
+
+        # Clean up per-cue WAVs after master is built to free ephemeral disk space
+        shutil.rmtree(j_cues_dir, ignore_errors=True)
+        gc.collect()
+
+        state["status"] = "completed"
+        state["percent"] = 100
+        state["master_ready"] = True
+        state["master"] = master
+        state["elapsed_sec"] = round(time.time() - t_start, 2)
+        state["eta_sec"] = 0.0
+        extra = f" ({state['failed_cues']} skipped)" if state.get("failed_cues") else ""
+        state["stage"] = f"Master Stereo WAV ready!{extra}"
+        _write_job_state(job_id, state)
+    except Exception as e:
+        state["status"] = "failed"
+        state["error"] = str(e)
+        state["stage"] = f"Render failed: {e}"
+        state["elapsed_sec"] = round(time.time() - t_start, 2)
+        state["eta_sec"] = 0.0
+        _write_job_state(job_id, state)
+    finally:
+        with _JOBS_LOCK:
+            _JOB_CANCEL_EVENTS.pop(job_id, None)
 
 # -------------------------------------------------------------------------
 # 4. Fully Responsive Cross-OS / All-Screen Frontend (320px -> 4K)
@@ -573,7 +838,13 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
           <span class="text-slate-500">·</span>
           <span id="progressElapsed">Elapsed: 00:00</span>
         </div>
-        <div id="progressEta" class="font-semibold text-amber-300">Remaining: calculating...</div>
+        <div class="flex items-center gap-2">
+          <div id="progressEta" class="font-semibold text-amber-300">Remaining: calculating...</div>
+          <button id="btnCancelJob" type="button" class="hidden px-2 py-0.5 rounded-md bg-rose-600/20 hover:bg-rose-600/40 border border-rose-500/40 text-rose-300 text-[10px] font-semibold transition">Cancel</button>
+        </div>
+      </div>
+      <div id="progressBgNote" class="hidden text-[10px] sm:text-[11px] text-slate-400">
+        Runs in background on server — safe to switch tabs, minimize, or close this page and return later.
       </div>
     </div>
 
@@ -632,7 +903,13 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
               <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200 truncate">Paste Any SRT Script</h2>
               <span class="hidden sm:inline-flex px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">Auto-detect</span>
             </div>
-            <button id="btnParse" type="button" class="px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md bg-sky-600/25 hover:bg-sky-600/40 text-xs text-sky-200 font-medium border border-sky-500/40 transition whitespace-nowrap">Detect Speakers</button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <label class="px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md bg-[#161d2b] hover:bg-[#1e283a] text-xs text-slate-200 font-medium border border-[#232e42] transition whitespace-nowrap cursor-pointer flex items-center">
+                Upload .SRT
+                <input id="srtFileInput" type="file" accept=".srt,.txt" class="hidden" />
+              </label>
+              <button id="btnParse" type="button" class="px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md bg-sky-600/25 hover:bg-sky-600/40 text-xs text-sky-200 font-medium border border-sky-500/40 transition whitespace-nowrap">Detect Speakers</button>
+            </div>
           </div>
           <textarea id="srtInput" spellcheck="false"
             class="w-full h-56 sm:h-72 lg:h-80 bg-[#090c12] border border-[#232e42] rounded-lg p-3 font-mono font-deva text-xs leading-relaxed text-slate-200 focus:outline-none focus:border-sky-500 resize-y"></textarea>
@@ -664,6 +941,10 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
           <span id="cueCountBadge" class="text-[11px] font-mono text-slate-400">0 cues</span>
         </div>
         <div id="cueList" class="divide-y divide-[#232e42]/70"></div>
+        <div id="cuePager" class="hidden px-3 py-2.5 border-t border-[#232e42] flex items-center justify-between gap-2 text-xs text-slate-400">
+          <span id="cuePagerInfo"></span>
+          <button id="btnLoadMoreCues" type="button" class="px-3 py-1.5 rounded-md bg-[#161d2b] hover:bg-[#1e283a] border border-[#232e42] text-sky-300 font-medium transition">Show 60 more</button>
+        </div>
       </div>
     </section>
 
@@ -699,9 +980,10 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
 
     const fmtSec = (sec) => {
       sec = Math.max(0, Math.round(sec));
-      const m = String(Math.floor(sec / 60)).padStart(2, '0');
+      const h = Math.floor(sec / 3600);
+      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
       const s = String(sec % 60).padStart(2, '0');
-      return `${m}:${s}`;
+      return h > 0 ? `${h}:${m}:${s}` : `${m}:${s}`;
     };
 
     let progressTick = null;
@@ -1022,11 +1304,18 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       });
     }
 
+    let visibleCueLimit = 60;
     function renderCues() {
       document.getElementById('cueCountBadge').textContent = `${cues.length} cues`;
       const el = document.getElementById('cueList');
       const names = Object.keys(speakers);
-      el.innerHTML = cues.map((c, idx) => {
+      const shown = cues.slice(0, visibleCueLimit);
+      const pager = document.getElementById('cuePager');
+      if (pager) {
+        pager.classList.toggle('hidden', cues.length <= shown.length);
+        document.getElementById('cuePagerInfo').textContent = `Showing ${shown.length} of ${cues.length} cues`;
+      }
+      el.innerHTML = shown.map((c, idx) => {
         const color = PALETTE[Math.max(0, names.indexOf(c.voice)) % PALETTE.length];
         const slotSec = ((c.end_ms - c.start_ms) / 1000).toFixed(2);
         return `
@@ -1092,75 +1381,145 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       log(`Cue #${id} ready (${res.duration_ms}ms, engine=${res.engine}) in ${res.gen_time_sec}s.`);
     }
 
+    const ACTIVE_JOB_KEY = 'dv_active_job_id';
+    let activeJobId = null;
+    let jobPollTimer = null;
+
+    function stopJobPolling() {
+      if (jobPollTimer) { clearInterval(jobPollTimer); jobPollTimer = null; }
+      const cancelBtn = document.getElementById('btnCancelJob');
+      if (cancelBtn) cancelBtn.classList.add('hidden');
+      const bgNote = document.getElementById('progressBgNote');
+      if (bgNote) bgNote.classList.add('hidden');
+    }
+
+    async function pollJobStatus(jobId) {
+      if (!jobId) return;
+      try {
+        const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}?t=${Date.now()}`, { cache: 'no-store' });
+        if (!resp.ok) {
+          stopJobPolling();
+          localStorage.removeItem(ACTIVE_JOB_KEY);
+          return;
+        }
+        const st = await resp.json();
+        const btn = document.getElementById('btnRenderAll');
+        const cancelBtn = document.getElementById('btnCancelJob');
+        const bgNote = document.getElementById('progressBgNote');
+
+        if (st.status === 'running' || st.status === 'mixing' || st.status === 'queued') {
+          activeJobId = jobId;
+          btn.disabled = true;
+          btn.textContent = `${st.percent}%`;
+          if (cancelBtn) cancelBtn.classList.remove('hidden');
+          if (bgNote) bgNote.classList.remove('hidden');
+          const panel = document.getElementById('progressPanel');
+          if (panel.classList.contains('hidden')) {
+            startProgress(st.stage || 'Resuming background render...', `${st.completed || 0} / ${st.total || 0} cues`, st.eta_sec);
+          }
+          progressStartMs = Date.now() - (st.elapsed_sec || 0) * 1000;
+          updateProgress(st.percent, st.stage, `${st.completed || 0} / ${st.total || 0} cues`, st.eta_sec);
+        } else if (st.status === 'completed') {
+          stopJobPolling();
+          activeJobId = null;
+          btn.disabled = false;
+          btn.textContent = 'Render All';
+          const dlUrl = `/api/jobs/${encodeURIComponent(jobId)}/download`;
+          document.getElementById('masterAudio').src = `${dlUrl}?t=${Date.now()}`;
+          document.getElementById('btnDownload').href = dlUrl;
+          if (st.master) {
+            document.getElementById('masterMeta').textContent = `Master WAV ready: ${fmtSec(st.master.duration_ms / 1000)} · ${st.master.sample_rate} Hz Stereo (${st.master.cues_mixed} cues)`;
+          }
+          finishProgress(true, st.stage || 'Master Stereo WAV ready!', `${st.completed || st.total} / ${st.total} cues`);
+          log(`Master WAV ready (${fmtSec(st.elapsed_sec || 0)})! Press Play or Download WAV.`);
+        } else if (st.status === 'cancelled') {
+          stopJobPolling();
+          activeJobId = null;
+          btn.disabled = false;
+          btn.textContent = 'Render All';
+          finishProgress(false, st.stage || 'Render cancelled', `${st.completed || 0} / ${st.total || 0} cues`);
+          log(st.stage || 'Render cancelled.', false);
+        } else if (st.status === 'failed') {
+          stopJobPolling();
+          activeJobId = null;
+          btn.disabled = false;
+          btn.textContent = 'Render All';
+          finishProgress(false, st.stage || 'Render failed', `${st.completed || 0} / ${st.total || 0} cues`);
+          log(`Render failed: ${st.error || 'Unknown error'}`, false);
+        }
+      } catch (_) {}
+    }
+
+    function beginJobPolling(jobId) {
+      stopJobPolling();
+      activeJobId = jobId;
+      localStorage.setItem(ACTIVE_JOB_KEY, jobId);
+      pollJobStatus(jobId);
+      jobPollTimer = setInterval(() => pollJobStatus(jobId), 1500);
+    }
+
+    async function cancelActiveJob() {
+      if (!activeJobId) return;
+      try {
+        await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}/cancel`, { method: 'POST' });
+        log('Cancelling background job...');
+      } catch (_) {}
+    }
+
     async function renderAll() {
       const btn = document.getElementById('btnRenderAll');
+      const srtText = document.getElementById('srtInput').value;
       const totalEst = Math.max(1, cues.length);
       btn.disabled = true;
-      btn.textContent = '0%';
-      startProgress(`Starting render (${totalEst} cues)...`, `0 / ${totalEst} cues`, totalEst * 3 + 2);
+      btn.textContent = 'Starting...';
+      startProgress(`Starting background render (${totalEst} cues)...`, `0 / ${totalEst} cues`, totalEst * 2.6 + 3);
+      document.getElementById('progressBgNote').classList.remove('hidden');
       try {
-        log(`Synthesizing ${totalEst} cues with live progress...`);
-        const resp = await fetch('/api/render-all-stream', {
+        const resp = await fetch('/api/jobs/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ srt: document.getElementById('srtInput').value, speakers, auto_fit: document.getElementById('chkAutoFit').checked })
+          body: JSON.stringify({ srt: srtText, speakers, auto_fit: document.getElementById('chkAutoFit').checked })
         });
         if (!resp.ok) throw new Error(await resp.text());
-
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let finalData = null;
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop();
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            const evt = JSON.parse(line);
-            if (evt.type === 'start') {
-              updateProgress(2, `Synthesizing ${evt.total} dialogue cues...`, `0 / ${evt.total} cues`, evt.eta_sec);
-            } else if (evt.type === 'cue_start') {
-              btn.textContent = `${evt.percent}%`;
-              updateProgress(evt.percent, `Generating cue #${evt.index} (${evt.voice})...`, `${evt.index - 1} / ${evt.total} cues`, evt.eta_sec);
-            } else if (evt.type === 'cue_done') {
-              btn.textContent = `${evt.percent}%`;
-              const target = cues.find(c => c.id === evt.cue.id);
-              if (target) {
-                target.meta = evt.cue.meta;
-                target.audioUrl = `/api/cue-audio/${evt.cue.id}?t=${Date.now()}`;
-                renderCues();
-              }
-              updateProgress(evt.percent, `Completed cue #${evt.index} (${evt.cue.voice})`, `${evt.index} / ${evt.total} cues`, evt.eta_sec);
-            } else if (evt.type === 'mixing') {
-              btn.textContent = `${evt.percent}%`;
-              updateProgress(evt.percent, 'Mixing Master Stereo WAV...', `${evt.total} / ${evt.total} cues`, evt.eta_sec);
-            } else if (evt.type === 'done') {
-              finalData = evt;
-            } else if (evt.type === 'error') {
-              throw new Error(evt.detail || 'Render failed');
-            }
-          }
-        }
-
-        if (!finalData) throw new Error('Stream ended before completion.');
-        cues = finalData.cues.map(c => ({ ...c, audioUrl: `/api/cue-audio/${c.id}?t=${Date.now()}` }));
-        renderCues();
-        document.getElementById('masterAudio').src = `/api/download-master?t=${Date.now()}`;
-        document.getElementById('masterMeta').textContent = `Master WAV ready: ${(finalData.master.duration_ms/1000).toFixed(2)}s · ${finalData.master.sample_rate} Hz Stereo (${finalData.master.cues_mixed} cues)`;
-        switchTab('studio');
-        finishProgress(true, 'Master Stereo WAV ready!', `${finalData.cues.length} / ${finalData.cues.length} cues`);
-        log(`Master WAV complete in ${finalData.elapsed_sec.toFixed(1)}s! Press Play or Download WAV.`);
+        const data = await resp.json();
+        log(`Background job started (${data.total} cues). Safe to switch or close this tab!`);
+        beginJobPolling(data.job_id);
       } catch (e) {
-        finishProgress(false, `Render failed: ${e.message}`);
+        finishProgress(false, `Failed to start: ${e.message}`);
         log(`Render failed: ${e.message}`, false);
-      } finally {
         btn.disabled = false;
         btn.textContent = 'Render All';
       }
+    }
+
+    async function restoreLatestJob() {
+      const saved = localStorage.getItem(ACTIVE_JOB_KEY);
+      if (saved) {
+        await pollJobStatus(saved);
+        try {
+          const r = await fetch(`/api/jobs/${encodeURIComponent(saved)}?t=${Date.now()}`, { cache: 'no-store' });
+          if (r.ok) {
+            const st = await r.json();
+            if (st.status === 'running' || st.status === 'mixing' || st.status === 'queued') {
+              beginJobPolling(saved);
+            }
+            return;
+          }
+        } catch (_) {}
+      }
+      try {
+        const r = await fetch(`/api/jobs/latest?t=${Date.now()}`, { cache: 'no-store' });
+        if (!r.ok) return;
+        const st = await r.json();
+        if (st && st.job_id) {
+          localStorage.setItem(ACTIVE_JOB_KEY, st.job_id);
+          if (st.status === 'running' || st.status === 'mixing' || st.status === 'queued') {
+            beginJobPolling(st.job_id);
+          } else if (st.status === 'completed') {
+            await pollJobStatus(st.job_id);
+          }
+        }
+      } catch (_) {}
     }
 
     async function init() {
@@ -1173,6 +1532,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       document.getElementById('srtInput').value = data.sample_srt;
       document.getElementById('backendStatus').textContent = `${total} Natural Zero-Key Voices · ${data.sample_rate}Hz`;
       await parseScript(true);
+      await restoreLatestJob();
     }
 
     document.getElementById('tabStudio').addEventListener('click', () => switchTab('studio'));
@@ -1198,6 +1558,25 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
     });
     document.getElementById('btnParse').addEventListener('click', () => parseScript(false));
     document.getElementById('btnRenderAll').addEventListener('click', renderAll);
+    document.getElementById('btnCancelJob').addEventListener('click', cancelActiveJob);
+    document.getElementById('btnLoadMoreCues').addEventListener('click', () => {
+      visibleCueLimit += 60;
+      renderCues();
+    });
+    document.getElementById('srtFileInput').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const text = await file.text();
+      document.getElementById('srtInput').value = text;
+      visibleCueLimit = 60;
+      log(`Loaded "${file.name}" (${Math.round(file.size / 1024)} KB). Detecting speakers...`);
+      await parseScript(false);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && activeJobId) {
+        pollJobStatus(activeJobId);
+      }
+    });
     init();
   </script>
 </body>
@@ -1417,6 +1796,75 @@ def api_download_master():
     if not os.path.exists(MASTER_WAV_PATH):
         raise HTTPException(status_code=404, detail="Master WAV not rendered yet.")
     return FileResponse(MASTER_WAV_PATH, media_type="audio/wav", filename="dialogvox_master.wav")
+
+@app.post("/api/jobs/start")
+def api_job_start(req: RenderAllReq):
+    cues = parse_srt_dialog(req.srt)
+    if not cues:
+        raise HTTPException(status_code=400, detail="No valid SRT cues found.")
+    job_id = uuid.uuid4().hex[:12]
+    _cleanup_old_jobs(keep_job_id=job_id)
+    cancel_evt = threading.Event()
+    with _JOBS_LOCK:
+        _JOB_CANCEL_EVENTS[job_id] = cancel_evt
+    _write_job_state(job_id, {
+        "job_id": job_id,
+        "status": "queued",
+        "percent": 0,
+        "total": len(cues),
+        "completed": 0,
+        "stage": f"Queued {len(cues)} cues for background render...",
+        "elapsed_sec": 0.0,
+        "eta_sec": round(len(cues) * 2.6 + 3.0, 1),
+        "master_ready": False,
+        "master": None,
+        "error": None,
+    })
+    t = threading.Thread(
+        target=_run_background_job,
+        args=(job_id, cues, req.speakers, req.auto_fit),
+        daemon=True,
+    )
+    t.start()
+    return {"job_id": job_id, "total": len(cues), "status": "queued"}
+
+@app.get("/api/jobs/latest")
+def api_job_latest():
+    if not os.path.exists(_LATEST_JOB_FILE):
+        return {}
+    try:
+        with open(_LATEST_JOB_FILE, "r", encoding="utf-8") as f:
+            info = json.load(f)
+        st = _read_job_state(info.get("job_id", ""))
+        return st or {}
+    except Exception:
+        return {}
+
+@app.get("/api/jobs/{job_id}")
+def api_job_status(job_id: str):
+    st = _read_job_state(job_id)
+    if not st:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return st
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_job_cancel(job_id: str):
+    with _JOBS_LOCK:
+        evt = _JOB_CANCEL_EVENTS.get(job_id)
+    if evt:
+        evt.set()
+        return {"ok": True, "status": "cancelling"}
+    st = _read_job_state(job_id)
+    if not st:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return {"ok": True, "status": st.get("status")}
+
+@app.get("/api/jobs/{job_id}/download")
+def api_job_download(job_id: str):
+    p = os.path.join(_job_dir(job_id), "master.wav")
+    if not os.path.exists(p):
+        raise HTTPException(status_code=404, detail="Master WAV not ready yet.")
+    return FileResponse(p, media_type="audio/wav", filename=f"dialogvox_{job_id}.wav")
 
 if __name__ == "__main__":
     import uvicorn
