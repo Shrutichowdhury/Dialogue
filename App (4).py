@@ -1,0 +1,1041 @@
+"""DialogVox Studio v3 — Render Free-Tier Ready Standalone Server (Zero API Keys)."""
+import gc
+import os
+import re
+import time
+import wave
+import asyncio
+import subprocess
+import threading
+import tempfile
+import urllib.request
+from typing import Dict, Any
+
+import numpy as np
+import soundfile as sf
+import librosa
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, FileResponse
+from pydantic import BaseModel
+
+# -------------------------------------------------------------------------
+# 1. Ungated Piper Hindi ONNX Models (Direct HTTPS, Zero HF Token)
+# -------------------------------------------------------------------------
+VOICES_DIR = os.path.abspath("piper_hindi_voices")
+os.makedirs(VOICES_DIR, exist_ok=True)
+
+PIPER_BASE_MODELS = {
+    "rohan": {
+        "onnx_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/rohan/medium/hi_IN-rohan-medium.onnx",
+        "json_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/rohan/medium/hi_IN-rohan-medium.onnx.json",
+    },
+    "priyamvada": {
+        "onnx_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx",
+        "json_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx.json",
+    },
+    "pratham": {
+        "onnx_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx",
+        "json_url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx.json",
+    },
+}
+
+def _download_file(url: str, dest: str):
+    if os.path.exists(dest) and os.path.getsize(dest) > 1000:
+        return
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as out:
+        while True:
+            chunk = resp.read(1024 * 256)
+            if not chunk:
+                break
+            out.write(chunk)
+
+for _key, _info in PIPER_BASE_MODELS.items():
+    _info["onnx_path"] = os.path.join(VOICES_DIR, f"{_key}.onnx")
+    _info["json_path"] = os.path.join(VOICES_DIR, f"{_key}.onnx.json")
+    _download_file(_info["onnx_url"], _info["onnx_path"])
+    _download_file(_info["json_url"], _info["json_path"])
+
+# Lazy single-model loader keeps memory safely under Render Free's 512 MB RAM limit
+LOADED_PIPER_VOICES = {}
+SAMPLE_RATE = 24000
+USE_PYTHON_API = True
+
+def _get_piper_voice(model_key: str):
+    if model_key in LOADED_PIPER_VOICES:
+        return LOADED_PIPER_VOICES[model_key]
+    LOADED_PIPER_VOICES.clear()
+    gc.collect()
+    try:
+        from piper_tts import PiperVoice
+    except ImportError:
+        from piper import PiperVoice
+    info = PIPER_BASE_MODELS[model_key]
+    v = PiperVoice.load(info["onnx_path"], config_path=info["json_path"])
+    LOADED_PIPER_VOICES[model_key] = v
+    return v
+
+# -------------------------------------------------------------------------
+# 2. Unified 16-Voice Studio Catalog (Zero API Keys / Zero HF Tokens!)
+# -------------------------------------------------------------------------
+VOICE_CATALOG = {
+    "edge_madhur_natural":    {"engine": "edge", "model": "hi-IN-MadhurNeural",           "pitch": "+0Hz",  "rate": "+0%",  "gender": "M", "tag": "Lead / Natural",     "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Madhur — Natural Hindi Male"},
+    "edge_madhur_deep":       {"engine": "edge", "model": "hi-IN-MadhurNeural",           "pitch": "-16Hz", "rate": "-6%",  "gender": "M", "tag": "Deep / Dramatic",    "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Madhur Deep — Authority Male"},
+    "edge_madhur_narrator":   {"engine": "edge", "model": "hi-IN-MadhurNeural",           "pitch": "-8Hz",  "rate": "-10%", "gender": "M", "tag": "Story / Calm",       "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Madhur Calm — Storyteller Male"},
+    "edge_madhur_youth":      {"engine": "edge", "model": "hi-IN-MadhurNeural",           "pitch": "+12Hz", "rate": "+6%",  "gender": "M", "tag": "Youth / Energetic",  "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Madhur Youth — Energetic Male"},
+    "edge_swara_natural":     {"engine": "edge", "model": "hi-IN-SwaraNeural",            "pitch": "+0Hz",  "rate": "+0%",  "gender": "F", "tag": "Lead / Warm",        "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Swara — Warm Hindi Female"},
+    "edge_swara_soft":        {"engine": "edge", "model": "hi-IN-SwaraNeural",            "pitch": "-8Hz",  "rate": "-9%",  "gender": "F", "tag": "Soft / Emotional",   "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Swara Soft — Calm Female"},
+    "edge_swara_bright":      {"engine": "edge", "model": "hi-IN-SwaraNeural",            "pitch": "+14Hz", "rate": "+6%",  "gender": "F", "tag": "Young / Lively",     "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Swara Bright — Lively Female"},
+    "edge_prabhat_hinglish":  {"engine": "edge", "model": "en-IN-PrabhatNeural",          "pitch": "+0Hz",  "rate": "+0%",  "gender": "M", "tag": "Indian Eng / News",  "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Prabhat — Indian English Male"},
+    "edge_neerja_hinglish":   {"engine": "edge", "model": "en-IN-NeerjaNeural",           "pitch": "+0Hz",  "rate": "+0%",  "gender": "F", "tag": "Indian Eng / Clear", "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Neerja — Indian English Female"},
+    "edge_neerja_expressive": {"engine": "edge", "model": "en-IN-NeerjaExpressiveNeural", "pitch": "+0Hz",  "rate": "+0%",  "gender": "F", "tag": "Expressive / Eng",   "group": "Ultra-Natural Neural (Edge-TTS)", "label": "Neerja Expressive — Indian Eng"},
+    "piper_rohan":            {"engine": "piper", "model": "rohan",      "pitch_shift": 0.0,  "gender": "M", "tag": "Offline / Natural", "group": "Offline Local (Piper ONNX · MIT)", "label": "Rohan — Offline Hindi Male"},
+    "piper_rohan_warm":       {"engine": "piper", "model": "rohan",      "pitch_shift": -1.1, "gender": "M", "tag": "Offline / Deep",    "group": "Offline Local (Piper ONNX · MIT)", "label": "Rohan Warm — Offline Deeper Male"},
+    "piper_priyamvada":       {"engine": "piper", "model": "priyamvada", "pitch_shift": 0.0,  "gender": "F", "tag": "Offline / Clear",   "group": "Offline Local (Piper ONNX · MIT)", "label": "Priyamvada — Offline Hindi Female"},
+    "piper_priyamvada_soft":  {"engine": "piper", "model": "priyamvada", "pitch_shift": -0.9, "gender": "F", "tag": "Offline / Soft",    "group": "Offline Local (Piper ONNX · MIT)", "label": "Priyamvada Soft — Calm Female"},
+    "piper_pratham":          {"engine": "piper", "model": "pratham",    "pitch_shift": 0.0,  "gender": "M", "tag": "Offline / Crisp",   "group": "Offline Local (Piper ONNX · MIT)", "label": "Pratham — Offline Hindi Male"},
+    "piper_pratham_deep":     {"engine": "piper", "model": "pratham",    "pitch_shift": -1.5, "gender": "M", "tag": "Offline / Elder",   "group": "Offline Local (Piper ONNX · MIT)", "label": "Pratham Deep — Bold/Elder Male"},
+}
+
+MALE_DEFAULTS = ["edge_madhur_natural", "edge_madhur_deep", "edge_madhur_youth", "edge_madhur_narrator", "piper_rohan", "piper_pratham"]
+FEMALE_DEFAULTS = ["edge_swara_natural", "edge_swara_soft", "edge_swara_bright", "piper_priyamvada"]
+
+DEFAULT_SPEAKER_PRESETS = {
+    "Rahul":  {"voice_id": "edge_madhur_natural", "speed": 1.0, "pitch_shift": 0.0, "pan": -0.25, "gain": 1.0},
+    "Neha":   {"voice_id": "edge_swara_natural",  "speed": 1.0, "pitch_shift": 0.0, "pan":  0.00, "gain": 1.0},
+    "Vikram": {"voice_id": "edge_madhur_deep",    "speed": 1.0, "pitch_shift": 0.0, "pan":  0.25, "gain": 1.05},
+}
+
+USER_SAMPLE_SRT = """00:00:01,000 --> 00:00:03,000
+<dialog voice='Rahul'>क्या तुमने दरवाज़ा बंद कर दिया?</dialog>
+00:00:03,000 --> 00:00:05,000
+<dialog voice='Neha'>हाँ, मैंने दरवाज़ा बंद कर दिया है।</dialog>
+00:00:05,000 --> 00:00:07,500
+<dialog voice='Vikram'>बहुत अच्छा, अब हमें आगे बढ़ना चाहिए।</dialog>
+00:00:07,500 --> 00:00:09,500
+<dialog voice='Rahul'>लेकिन मुझे यहाँ कुछ गड़बड़ लग रही है।</dialog>
+00:00:09,500 --> 00:00:12,000
+<dialog voice='Neha'>तुम चिंता मत करो, सब ठीक हो जाएगा।</dialog>
+00:00:12,000 --> 00:00:14,500
+<dialog voice='Vikram'>हमें जल्दी फैसला लेना होगा।</dialog>
+00:00:14,500 --> 00:00:17,000
+<dialog voice='Rahul'>ठीक है, हम अभी यहाँ से निकलते हैं।</dialog>
+00:00:17,000 --> 00:00:19,000
+<dialog voice='Vikram'>चलो, मेरे पीछे आओ।</dialog>"""
+
+# -------------------------------------------------------------------------
+# 3. SRT Parser, Dual-Engine TTS & Stereo Mastering Engine
+# -------------------------------------------------------------------------
+OUTPUT_DIR = os.path.abspath("dialogvox_outputs")
+CUES_DIR = os.path.join(OUTPUT_DIR, "cues")
+PREVIEWS_DIR = os.path.join(OUTPUT_DIR, "previews")
+os.makedirs(CUES_DIR, exist_ok=True)
+os.makedirs(PREVIEWS_DIR, exist_ok=True)
+MASTER_WAV_PATH = os.path.join(OUTPUT_DIR, "dialogvox_master.wav")
+
+_SYNTH_LOCK = threading.Lock()
+
+TIME_RE = re.compile(r"(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})")
+DIALOG_RE = re.compile(r"<dialog\b([^>]*)>([\s\S]*?)</dialog>", re.IGNORECASE)
+VOICE_ATTR_RE = re.compile(r"(?:voice|speaker)\s*=\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
+
+def ts_to_ms(ts: str) -> int:
+    clean = ts.strip().replace(".", ",")
+    parts = clean.split(":")
+    h = m = s = ms = 0
+    if len(parts) == 3:
+        h, m = int(parts[0]), int(parts[1])
+        sp = parts[2].split(",")
+        s = int(sp[0])
+        ms = int((sp[1] if len(sp) > 1 else "0").ljust(3, "0")[:3])
+    elif len(parts) == 2:
+        m = int(parts[0])
+        sp = parts[1].split(",")
+        s = int(sp[0])
+        ms = int((sp[1] if len(sp) > 1 else "0").ljust(3, "0")[:3])
+    return ((h * 3600 + m * 60 + s) * 1000) + ms
+
+def parse_srt_dialog(raw_text: str):
+    lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cues = []
+    i = 0
+    cue_id = 1
+    while i < len(lines):
+        line = lines[i].strip()
+        m = TIME_RE.search(line)
+        if m:
+            start_ms = ts_to_ms(m.group(1))
+            end_ms = max(start_ms + 250, ts_to_ms(m.group(2)))
+            i += 1
+            body_lines = []
+            while i < len(lines):
+                nxt = lines[i].strip()
+                if not nxt:
+                    i += 1
+                    break
+                if TIME_RE.search(nxt):
+                    break
+                if nxt.isdigit() and i + 1 < len(lines) and TIME_RE.search(lines[i + 1].strip()):
+                    break
+                body_lines.append(nxt)
+                i += 1
+            body = " ".join(body_lines).strip()
+            dm = DIALOG_RE.search(body)
+            voice, text = "Narrator", body
+            if dm:
+                attrs, text = dm.group(1), dm.group(2).strip()
+                vm = VOICE_ATTR_RE.search(attrs)
+                if vm:
+                    voice = vm.group(1).strip()
+            elif ":" in body:
+                left, right = body.split(":", 1)
+                if 1 <= len(left.strip()) <= 24:
+                    voice, text = left.strip(), right.strip()
+            if text:
+                cues.append({
+                    "id": cue_id,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "voice": voice,
+                    "text": text,
+                })
+                cue_id += 1
+        else:
+            i += 1
+    cues.sort(key=lambda c: c["start_ms"])
+    return cues
+
+def is_female_name(name: str) -> bool:
+    l = name.lower()
+    return any(k in l for k in [
+        "neha", "priya", "divya", "rani", "ananya", "pooja", "sita", "meera",
+        "maya", "kavya", "diya", "nisha", "isha", "anushka", "swara", "neerja",
+        "priyamvada", "mom", "mother", "maa", "sister", "didi", "female", "girl", "woman", "aunty"
+    ])
+
+def auto_assign_voice_id(speaker_name: str, idx: int) -> str:
+    if speaker_name in DEFAULT_SPEAKER_PRESETS:
+        return DEFAULT_SPEAKER_PRESETS[speaker_name]["voice_id"]
+    if is_female_name(speaker_name):
+        return FEMALE_DEFAULTS[idx % len(FEMALE_DEFAULTS)]
+    return MALE_DEFAULTS[idx % len(MALE_DEFAULTS)]
+
+def _synth_edge_raw(text: str, model_name: str, pitch_hz: str = "+0Hz", rate_pct: str = "+0%") -> tuple:
+    import edge_tts
+    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
+        tmp_mp3 = tf.name
+    try:
+        async def _go():
+            comm = edge_tts.Communicate(text, model_name, pitch=pitch_hz, rate=rate_pct)
+            await comm.save(tmp_mp3)
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_go())
+        finally:
+            loop.close()
+        wav, sr = librosa.load(tmp_mp3, sr=SAMPLE_RATE, mono=True)
+        return wav.astype(np.float32), sr
+    finally:
+        if os.path.exists(tmp_mp3):
+            os.remove(tmp_mp3)
+
+def _synth_piper_raw(text: str, model_key: str, speed: float = 1.0) -> tuple:
+    model_key = model_key if model_key in PIPER_BASE_MODELS else "rohan"
+    length_scale = max(0.55, min(1.8, 1.0 / max(0.5, float(speed))))
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        tmp_wav = tf.name
+    try:
+        if USE_PYTHON_API:
+            try:
+                v = _get_piper_voice(model_key)
+                with wave.open(tmp_wav, "wb") as wf:
+                    try:
+                        from piper.config import SynthesisConfig
+                        v.synthesize_wav(text, wf, syn_config=SynthesisConfig(length_scale=length_scale))
+                    except Exception:
+                        v.synthesize(text, wf, length_scale=length_scale)
+            except Exception:
+                info = PIPER_BASE_MODELS[model_key]
+                subprocess.run(
+                    ["piper", "--model", info["onnx_path"], "--config", info["json_path"],
+                     "--length_scale", str(length_scale), "--output_file", tmp_wav],
+                    input=text.encode("utf-8"), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                )
+        else:
+            info = PIPER_BASE_MODELS[model_key]
+            subprocess.run(
+                ["piper", "--model", info["onnx_path"], "--config", info["json_path"],
+                 "--length_scale", str(length_scale), "--output_file", tmp_wav],
+                input=text.encode("utf-8"), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        wav, sr = sf.read(tmp_wav, dtype="float32")
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        if sr != SAMPLE_RATE:
+            wav = librosa.resample(wav, orig_sr=sr, target_sr=SAMPLE_RATE)
+        return wav, SAMPLE_RATE
+    finally:
+        if os.path.exists(tmp_wav):
+            os.remove(tmp_wav)
+
+def _combine_rate_pct(base_rate_str: str, speed_mult: float) -> str:
+    base = int(base_rate_str.replace("%", "").replace("+", "") or "0")
+    extra = int(round((float(speed_mult) - 1.0) * 100))
+    total = max(-45, min(60, base + extra))
+    return f"{total:+d}%"
+
+def _process_audio(wav: np.ndarray, sr: int, pitch_shift: float, slot_ms: int, auto_fit: bool, max_stretch: float = 1.45):
+    if wav.size > 0:
+        trimmed, _ = librosa.effects.trim(wav, top_db=34.0)
+        if trimmed.size > int(0.08 * sr):
+            wav = trimmed
+    if abs(float(pitch_shift)) >= 0.1 and wav.size > 512:
+        wav = librosa.effects.pitch_shift(wav, sr=sr, n_steps=float(pitch_shift))
+    peak = float(np.max(np.abs(wav))) if wav.size else 1.0
+    if peak > 1e-5:
+        wav = (wav / peak) * 0.9
+    raw_dur_ms = int(round(len(wav) / sr * 1000))
+    stretch = 1.0
+    if auto_fit and slot_ms > 250 and raw_dur_ms > slot_ms * 1.03:
+        stretch = min(max_stretch, raw_dur_ms / float(slot_ms))
+        if stretch > 1.02:
+            wav = librosa.effects.time_stretch(wav, rate=stretch)
+    fade = min(len(wav) // 4, int(0.008 * sr))
+    if fade > 0:
+        wav[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        wav[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+    return wav, raw_dur_ms, stretch
+
+def synthesize_cue(
+    cue_id: int,
+    text: str,
+    speaker_name: str,
+    voice_id: str = "",
+    speed: float = 1.0,
+    pitch_shift: float = 0.0,
+    slot_ms: int = 0,
+    auto_fit: bool = True,
+    out_path: str = None,
+):
+    if not voice_id or voice_id not in VOICE_CATALOG:
+        voice_id = auto_assign_voice_id(speaker_name, 0)
+    vcfg = VOICE_CATALOG[voice_id]
+    t0 = time.time()
+    fallback_used = False
+
+    with _SYNTH_LOCK:
+        if vcfg["engine"] == "edge":
+            try:
+                rate_str = _combine_rate_pct(vcfg["rate"], speed)
+                wav, sr = _synth_edge_raw(text, vcfg["model"], pitch_hz=vcfg["pitch"], rate_pct=rate_str)
+                total_pitch = float(pitch_shift)
+            except Exception as e:
+                print(f"[Fallback to Offline Piper for cue {cue_id}: {e}]")
+                fb_key = "priyamvada" if vcfg["gender"] == "F" else "rohan"
+                wav, sr = _synth_piper_raw(text, fb_key, speed=speed)
+                total_pitch = float(pitch_shift)
+                fallback_used = True
+        else:
+            wav, sr = _synth_piper_raw(text, vcfg["model"], speed=speed)
+            total_pitch = float(pitch_shift) + float(vcfg.get("pitch_shift", 0.0))
+
+    wav, raw_dur_ms, stretch = _process_audio(wav, sr, total_pitch, slot_ms, auto_fit)
+    target = out_path or os.path.join(CUES_DIR, f"cue_{cue_id}.wav")
+    sf.write(target, wav.astype(np.float32), sr, subtype="PCM_16")
+    return {
+        "cue_id": cue_id,
+        "voice_id": voice_id,
+        "engine": "piper_fallback" if fallback_used else vcfg["engine"],
+        "path": target,
+        "raw_dur_ms": raw_dur_ms,
+        "duration_ms": int(round(len(wav) / sr * 1000)),
+        "stretch_factor": round(stretch, 2),
+        "gen_time_sec": round(time.time() - t0, 3),
+        "sample_rate": sr,
+    }
+
+def mix_master_wav(cues: list, speaker_cfg: dict = None, out_path: str = MASTER_WAV_PATH):
+    speaker_cfg = speaker_cfg or {}
+    if not cues:
+        raise ValueError("No cues provided to mix.")
+    max_end_ms = max(c["end_ms"] for c in cues) + 500
+    loaded = []
+    for c in cues:
+        p = os.path.join(CUES_DIR, f"cue_{c['id']}.wav")
+        if not os.path.exists(p):
+            continue
+        wav, sr = sf.read(p, dtype="float32")
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        if sr != SAMPLE_RATE:
+            wav = librosa.resample(wav, orig_sr=sr, target_sr=SAMPLE_RATE)
+        end_ms = int((int(c["start_ms"] / 1000.0 * SAMPLE_RATE) + len(wav)) / SAMPLE_RATE * 1000) + 300
+        max_end_ms = max(max_end_ms, end_ms)
+        loaded.append((c, wav))
+
+    total_samples = int(max_end_ms / 1000.0 * SAMPLE_RATE)
+    master = np.zeros((total_samples, 2), dtype=np.float32)
+
+    for c, wav in loaded:
+        sp = speaker_cfg.get(c["voice"], DEFAULT_SPEAKER_PRESETS.get(c["voice"], {}))
+        pan = float(sp.get("pan", 0.0))
+        gain = float(sp.get("gain", 1.0))
+        angle = (pan + 1.0) * (np.pi / 4.0)
+        g_l = float(np.cos(angle)) * gain
+        g_r = float(np.sin(angle)) * gain
+        s_idx = max(0, int(c["start_ms"] / 1000.0 * SAMPLE_RATE))
+        e_idx = min(total_samples, s_idx + len(wav))
+        seg = wav[: e_idx - s_idx]
+        master[s_idx:e_idx, 0] += seg * g_l
+        master[s_idx:e_idx, 1] += seg * g_r
+
+    peak = float(np.max(np.abs(master))) if master.size else 1.0
+    if peak > 1e-5:
+        master = master * (0.891 / peak)
+
+    sf.write(out_path, master, SAMPLE_RATE, subtype="PCM_16")
+    return {
+        "path": out_path,
+        "duration_ms": int(total_samples / SAMPLE_RATE * 1000),
+        "sample_rate": SAMPLE_RATE,
+        "channels": 2,
+        "cues_mixed": len(loaded),
+    }
+
+# -------------------------------------------------------------------------
+# 4. Embedded DialogVox Studio v3 Frontend
+# -------------------------------------------------------------------------
+FRONTEND_HTML = r"""<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DialogVox Studio v3 — Natural Voice Gallery</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    body { background: #090c12; color: #e6ecf5; font-family: 'Inter', 'Noto Sans Devanagari', sans-serif; }
+    .font-mono { font-family: 'JetBrains Mono', monospace; }
+    .font-deva { font-family: 'Noto Sans Devanagari', 'Inter', sans-serif; }
+    input[type="range"] { accent-color: #38bdf8; }
+    .voice-card-playing { border-color: #34d399 !important; box-shadow: 0 0 0 1px rgba(52,211,153,0.45), 0 0 20px rgba(16,185,129,0.18); }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <header class="sticky top-0 z-30 bg-[#101520]/95 backdrop-blur border-b border-[#232e42]">
+    <div class="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center font-bold text-white text-sm shrink-0">DV</div>
+        <div class="truncate">
+          <h1 class="text-sm font-semibold text-white leading-none">DialogVox Studio v3</h1>
+          <p class="text-[11px] text-emerald-400 mt-0.5 font-mono truncate" id="backendStatus">16 Natural Zero-Key Voices · Audition Gallery</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button id="tabStudio" class="px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold transition">SRT Studio</button>
+        <button id="tabGallery" class="px-3 py-1.5 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] text-slate-200 border border-[#232e42] text-xs font-semibold transition">Voice Gallery (16)</button>
+        <button id="btnRenderAll" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition">Render All</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 py-4 space-y-4">
+    <section id="viewGallery" class="hidden space-y-4">
+      <div class="rounded-xl bg-[#101520] border border-[#232e42] p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-semibold text-white">Voice Audition Gallery</h2>
+            <p class="text-xs text-slate-400">Preview every natural voice with your own Hindi line and assign it straight to any SRT speaker.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button id="btnPreviewAll" class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition">Preview All</button>
+            <button id="btnStopPreview" class="px-3 py-1.5 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] border border-[#232e42] text-slate-300 text-xs font-semibold transition">Stop</button>
+          </div>
+        </div>
+        <div class="flex flex-col sm:flex-row gap-2.5">
+          <input id="gallerySampleText" type="text"
+            value="नमस्ते! क्या तुमने दरवाज़ा बंद कर दिया? हमें अब आगे बढ़ना चाहिए।"
+            class="flex-1 bg-[#090c12] border border-[#232e42] rounded-lg px-3 py-2 text-sm text-slate-100 font-deva focus:outline-none focus:border-sky-500"
+            placeholder="Type any Hindi or Hinglish sentence to test all voices..." />
+          <div class="flex flex-wrap items-center gap-1.5" id="galleryFilters">
+            <button data-filter="all" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-600 text-white">All</button>
+            <button data-filter="M" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]">Male</button>
+            <button data-filter="F" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]">Female</button>
+            <button data-filter="edge" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]">Edge Neural</button>
+            <button data-filter="piper" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]">Offline Piper</button>
+          </div>
+        </div>
+      </div>
+      <div id="voiceGalleryGrid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"></div>
+    </section>
+
+    <section id="viewStudio" class="space-y-4">
+      <div class="rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div class="space-y-0.5">
+          <div class="text-xs font-semibold uppercase tracking-wider text-slate-300">Master Stereo Mixdown</div>
+          <div id="masterMeta" class="text-[11px] text-slate-400 font-mono">Paste any SRT below — speakers are detected automatically so you can assign a voice to each one.</div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <audio id="masterAudio" controls class="h-9 flex-1 sm:w-80"></audio>
+          <a id="btnDownload" href="/api/download-master" download="dialogvox_master.wav" class="px-3 py-2 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] border border-emerald-500/40 text-emerald-300 text-xs font-semibold transition shrink-0">Download WAV</a>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div class="lg:col-span-5 rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-col gap-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200">Paste Any SRT Script</h2>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">Auto-detect</span>
+            </div>
+            <button id="btnParse" class="px-2.5 py-1 rounded-md bg-sky-600/25 hover:bg-sky-600/40 text-xs text-sky-200 font-medium border border-sky-500/40 transition">Detect Speakers</button>
+          </div>
+          <textarea id="srtInput" spellcheck="false"
+            class="w-full h-72 bg-[#090c12] border border-[#232e42] rounded-lg p-3 font-mono font-deva text-xs leading-relaxed text-slate-200 focus:outline-none focus:border-sky-500"></textarea>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input id="chkAutoFit" type="checkbox" checked class="rounded bg-[#090c12] border-[#232e42]" />
+              <span>Auto-fit clip duration to SRT slot</span>
+            </label>
+            <span id="summaryPill" class="text-[11px] font-mono text-sky-300">0 speakers · 0 cues</span>
+          </div>
+        </div>
+
+        <div class="lg:col-span-7 rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-col gap-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200">Detected Speakers — Assign a Voice to Each</h2>
+            <div class="flex items-center gap-2">
+              <button id="btnJumpGallery" class="text-[11px] text-sky-300 hover:underline">Browse All 16 Voices →</button>
+              <span id="speakerCountPill" class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">0 detected</span>
+            </div>
+          </div>
+          <div id="speakerGrid" class="space-y-2.5 max-h-80 overflow-y-auto pr-1"></div>
+        </div>
+      </div>
+
+      <div class="rounded-xl bg-[#101520] border border-[#232e42] overflow-hidden">
+        <div class="px-3.5 py-2.5 border-b border-[#232e42] flex items-center justify-between">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200">Dialogue Cue Sheet</h2>
+          <span id="cueCountBadge" class="text-[11px] font-mono text-slate-400">0 cues</span>
+        </div>
+        <div id="cueList" class="divide-y divide-[#232e42]/70"></div>
+      </div>
+    </section>
+
+    <div id="statusLog" class="rounded-xl bg-[#0b0f17] border border-[#232e42] px-3.5 py-2 text-xs font-mono text-slate-400">Ready.</div>
+  </main>
+
+  <script>
+    const PALETTE = ['#f59e0b', '#10b981', '#38bdf8', '#a78bfa', '#fb7185', '#2dd4bf', '#f97316', '#84cc16'];
+    let voiceCatalog = {};
+    let cues = [];
+    let speakers = {};
+    let parseTimer = null;
+    let galleryFilter = 'all';
+    let previewCache = {};
+    let activeAudio = null;
+    let activeVoiceId = null;
+    let sequentialPlay = false;
+
+    const log = (msg, ok = true) => {
+      const el = document.getElementById('statusLog');
+      el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      el.className = `rounded-xl bg-[#0b0f17] border border-[#232e42] px-3.5 py-2 text-xs font-mono ${ok ? 'text-emerald-300' : 'text-rose-300'}`;
+    };
+
+    const msToSrt = (ms) => {
+      ms = Math.max(0, Math.round(ms));
+      const h = String(Math.floor(ms / 3600000)).padStart(2,'0');
+      const m = String(Math.floor((ms % 3600000) / 60000)).padStart(2,'0');
+      const s = String(Math.floor((ms % 60000) / 1000)).padStart(2,'0');
+      const mil = String(ms % 1000).padStart(3,'0');
+      return `${h}:${m}:${s},${mil}`;
+    };
+
+    function switchTab(tab) {
+      const isGallery = tab === 'gallery';
+      document.getElementById('viewStudio').classList.toggle('hidden', isGallery);
+      document.getElementById('viewGallery').classList.toggle('hidden', !isGallery);
+      document.getElementById('tabStudio').className = isGallery
+        ? 'px-3 py-1.5 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] text-slate-200 border border-[#232e42] text-xs font-semibold transition'
+        : 'px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold transition';
+      document.getElementById('tabGallery').className = isGallery
+        ? 'px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold transition'
+        : 'px-3 py-1.5 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] text-slate-200 border border-[#232e42] text-xs font-semibold transition';
+      if (isGallery) renderVoiceGallery();
+    }
+
+    function stopActivePreview() {
+      sequentialPlay = false;
+      if (activeAudio) {
+        try { activeAudio.pause(); activeAudio.currentTime = 0; } catch (_) {}
+        activeAudio = null;
+      }
+      activeVoiceId = null;
+      document.querySelectorAll('[data-vcard]').forEach(c => c.classList.remove('voice-card-playing'));
+      document.querySelectorAll('[data-gplay]').forEach(b => b.textContent = 'Preview');
+    }
+
+    function buildGroupedVoiceOptions(selectedId) {
+      const groups = {};
+      Object.entries(voiceCatalog).forEach(([id, info]) => {
+        if (!groups[info.group]) groups[info.group] = [];
+        groups[info.group].push([id, info.label]);
+      });
+      return Object.entries(groups).map(([gName, items]) =>
+        `<optgroup label="${gName}">${items.map(([id, label]) =>
+          `<option value="${id}" ${id === selectedId ? 'selected' : ''}>${label}</option>`).join('')}</optgroup>`
+      ).join('');
+    }
+
+    function getFilteredVoiceEntries() {
+      return Object.entries(voiceCatalog).filter(([id, v]) => {
+        if (galleryFilter === 'all') return true;
+        if (galleryFilter === 'M' || galleryFilter === 'F') return v.gender === galleryFilter;
+        return v.engine === galleryFilter;
+      });
+    }
+
+    function renderVoiceGallery() {
+      const grid = document.getElementById('voiceGalleryGrid');
+      const spNames = Object.keys(speakers);
+      const spOpts = spNames.map(n => `<option value="${n}">${n}</option>`).join('');
+      const entries = getFilteredVoiceEntries();
+
+      grid.innerHTML = entries.map(([id, v]) => {
+        const engineBadge = v.engine === 'edge'
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-sky-500/15 text-sky-300 border border-sky-500/30">Edge Neural</span>`
+          : `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">Offline Piper</span>`;
+        const genderBadge = v.gender === 'F'
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">Female</span>`
+          : `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">Male</span>`;
+        const isPlaying = activeVoiceId === id;
+        return `
+        <div data-vcard="${id}" class="rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-col justify-between gap-3 transition ${isPlaying ? 'voice-card-playing' : ''}">
+          <div class="space-y-1.5">
+            <div class="text-sm font-semibold text-white leading-snug">${v.label}</div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              ${engineBadge} ${genderBadge}
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-700/40 text-slate-300 border border-slate-600/40">${v.tag || 'Preset'}</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" data-gplay="${id}" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition shrink-0">${isPlaying ? 'Playing...' : 'Preview'}</button>
+            ${spNames.length ? `
+              <select data-gsel="${id}" class="flex-1 min-w-0 bg-[#090c12] border border-[#232e42] rounded-lg px-2 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-sky-500">${spOpts}</select>
+              <button type="button" data-gassign="${id}" class="px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 text-xs font-semibold shrink-0 transition">Assign</button>
+            ` : `<span class="text-[11px] text-slate-500">Parse SRT to assign</span>`}
+          </div>
+        </div>`;
+      }).join('');
+
+      grid.querySelectorAll('[data-gplay]').forEach(btn => {
+        btn.addEventListener('click', () => playGalleryVoice(btn.dataset.gplay, btn));
+      });
+      grid.querySelectorAll('[data-gassign]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const vid = btn.dataset.gassign;
+          const spName = grid.querySelector(`[data-gsel="${vid}"]`)?.value;
+          if (spName && speakers[spName]) {
+            speakers[spName].voice_id = vid;
+            renderSpeakers();
+            log(`Assigned "${voiceCatalog[vid].label}" to speaker ${spName}!`);
+          }
+        });
+      });
+    }
+
+    async function playGalleryVoice(voiceId, btnEl, onDone = null) {
+      const text = document.getElementById('gallerySampleText').value.trim() || 'नमस्ते, मैं आपकी कैसे मदद कर सकता हूँ?';
+      const cacheKey = `${voiceId}::${text}`;
+      if (activeAudio) { try { activeAudio.pause(); } catch (_) {} }
+      document.querySelectorAll('[data-vcard]').forEach(c => c.classList.remove('voice-card-playing'));
+      document.querySelectorAll('[data-gplay]').forEach(b => b.textContent = 'Preview');
+
+      activeVoiceId = voiceId;
+      const card = document.querySelector(`[data-vcard="${voiceId}"]`);
+      if (card) card.classList.add('voice-card-playing');
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Loading...'; }
+
+      try {
+        let url = previewCache[cacheKey];
+        if (!url) {
+          log(`Synthesizing preview for ${voiceCatalog[voiceId]?.label || voiceId}...`);
+          const resp = await fetch('/api/preview-voice', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ speaker_name: 'Preview', text, speaker: { voice_id: voiceId, speed: 1.0, pitch_shift: 0.0 } })
+          });
+          if (!resp.ok) throw new Error(await resp.text());
+          url = URL.createObjectURL(await resp.blob());
+          previewCache[cacheKey] = url;
+        }
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = 'Playing...'; }
+        const audio = new Audio(url);
+        activeAudio = audio;
+        audio.onended = () => {
+          if (activeVoiceId === voiceId) {
+            if (card) card.classList.remove('voice-card-playing');
+            if (btnEl) btnEl.textContent = 'Preview';
+            activeVoiceId = null;
+          }
+          if (onDone) onDone();
+        };
+        await audio.play();
+        log(`Playing: ${voiceCatalog[voiceId]?.label || voiceId}`);
+      } catch (e) {
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = 'Preview'; }
+        log(`Preview failed: ${e.message}`, false);
+        if (onDone) onDone();
+      }
+    }
+
+    async function previewAllFiltered() {
+      stopActivePreview();
+      sequentialPlay = true;
+      const ids = getFilteredVoiceEntries().map(([id]) => id);
+      let idx = 0;
+      const next = () => {
+        if (!sequentialPlay || idx >= ids.length) { sequentialPlay = false; return; }
+        const vid = ids[idx++];
+        playGalleryVoice(vid, document.querySelector(`[data-gplay="${vid}"]`), () => setTimeout(next, 280));
+      };
+      next();
+    }
+
+    function renderSpeakers() {
+      const names = Object.keys(speakers);
+      document.getElementById('speakerCountPill').textContent = `${names.length} speaker${names.length === 1 ? '' : 's'} detected`;
+      document.getElementById('summaryPill').textContent = `${names.length} speakers · ${cues.length} cues`;
+      const el = document.getElementById('speakerGrid');
+      if (!names.length) {
+        el.innerHTML = `<div class="p-6 text-center text-xs text-slate-400 border border-dashed border-[#232e42] rounded-lg">No speakers detected yet. Paste an SRT script on the left.</div>`;
+        return;
+      }
+      const counts = {};
+      cues.forEach(c => { counts[c.voice] = (counts[c.voice] || 0) + 1; });
+
+      el.innerHTML = names.map((name, idx) => {
+        const cfg = speakers[name];
+        const color = PALETTE[idx % PALETTE.length];
+        return `
+        <div class="rounded-lg bg-[#161d2b] border border-[#232e42] p-2.5 space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="flex items-center gap-2 min-w-[115px]">
+              <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${color}"></span>
+              <span class="text-xs font-semibold text-white truncate">${name}</span>
+              <span class="text-[10px] font-mono text-slate-400 bg-[#090c12] px-1.5 py-0.5 rounded border border-[#232e42]">${counts[name] || 0} line${counts[name]===1?'':'s'}</span>
+            </div>
+            <select data-sp="${name}" data-k="voice_id" class="flex-1 min-w-[200px] bg-[#090c12] border border-[#232e42] rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-sky-500">
+              ${buildGroupedVoiceOptions(cfg.voice_id)}
+            </select>
+            <button type="button" data-preview-sp="${name}" class="px-2.5 py-1 rounded-md bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-medium shrink-0 transition">Test</button>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[10px] text-slate-300">
+            <label class="flex flex-col gap-1"><span>Speed <b class="font-mono text-sky-300">${cfg.speed.toFixed(2)}x</b></span>
+              <input type="range" min="0.7" max="1.4" step="0.05" value="${cfg.speed}" data-sp="${name}" data-k="speed" /></label>
+            <label class="flex flex-col gap-1"><span>Pitch <b class="font-mono text-sky-300">${cfg.pitch_shift >= 0 ? '+' : ''}${cfg.pitch_shift.toFixed(1)} st</b></span>
+              <input type="range" min="-3" max="3" step="0.2" value="${cfg.pitch_shift}" data-sp="${name}" data-k="pitch_shift" /></label>
+            <label class="flex flex-col gap-1"><span>Gain <b class="font-mono text-sky-300">${Math.round(cfg.gain*100)}%</b></span>
+              <input type="range" min="0.4" max="1.4" step="0.05" value="${cfg.gain}" data-sp="${name}" data-k="gain" /></label>
+            <label class="flex flex-col gap-1"><span>Pan <b class="font-mono text-sky-300">${cfg.pan === 0 ? 'C' : (cfg.pan < 0 ? 'L' : 'R') + Math.round(Math.abs(cfg.pan)*100)}</b></span>
+              <input type="range" min="-0.8" max="0.8" step="0.05" value="${cfg.pan}" data-sp="${name}" data-k="pan" /></label>
+          </div>
+        </div>`;
+      }).join('');
+
+      el.querySelectorAll('[data-sp]').forEach(inp => {
+        inp.addEventListener('input', (e) => {
+          const name = e.target.dataset.sp, k = e.target.dataset.k;
+          speakers[name][k] = k === 'voice_id' ? e.target.value : parseFloat(e.target.value);
+          if (k !== 'voice_id') {
+            const labelEl = e.target.closest('label')?.querySelector('b');
+            if (labelEl) {
+              const v = speakers[name][k];
+              if (k === 'speed') labelEl.textContent = `${v.toFixed(2)}x`;
+              else if (k === 'pitch_shift') labelEl.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(1)} st`;
+              else if (k === 'gain') labelEl.textContent = `${Math.round(v*100)}%`;
+              else if (k === 'pan') labelEl.textContent = v === 0 ? 'C' : (v < 0 ? 'L' : 'R') + Math.round(Math.abs(v)*100);
+            }
+          }
+        });
+      });
+
+      el.querySelectorAll('[data-preview-sp]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const name = btn.dataset.previewSp;
+          const orig = btn.textContent;
+          btn.disabled = true; btn.textContent = '...';
+          try {
+            const sampleLine = (cues.find(c => c.voice === name) || {}).text || `नमस्ते, मैं ${name} हूँ।`;
+            const resp = await fetch('/api/preview-voice', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ speaker_name: name, text: sampleLine, speaker: speakers[name] })
+            });
+            if (!resp.ok) throw new Error(await resp.text());
+            new Audio(URL.createObjectURL(await resp.blob())).play();
+            log(`Playing ${name} (${voiceCatalog[speakers[name].voice_id]?.label || speakers[name].voice_id}).`);
+          } catch (e) {
+            log(`Preview error: ${e.message}`, false);
+          } finally {
+            btn.disabled = false; btn.textContent = orig;
+          }
+        });
+      });
+    }
+
+    function renderCues() {
+      document.getElementById('cueCountBadge').textContent = `${cues.length} cues`;
+      const el = document.getElementById('cueList');
+      const names = Object.keys(speakers);
+      el.innerHTML = cues.map((c, idx) => {
+        const color = PALETTE[Math.max(0, names.indexOf(c.voice)) % PALETTE.length];
+        const slotSec = ((c.end_ms - c.start_ms) / 1000).toFixed(2);
+        return `
+          <div class="p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-48 shrink-0 font-mono text-[11px]">
+              <div class="text-sky-300">${msToSrt(c.start_ms)} → ${msToSrt(c.end_ms)}</div>
+              <div class="text-slate-400 mt-0.5">#${idx+1} · ${slotSec}s slot ${c.meta ? `· <span class="text-emerald-300">WAV ${(c.meta.duration_ms/1000).toFixed(2)}s</span>` : ''}</div>
+            </div>
+            <div class="flex items-center gap-1.5 sm:w-28 shrink-0">
+              <span class="w-2 h-2 rounded-full shrink-0" style="background:${color}"></span>
+              <span class="text-xs font-semibold text-white truncate">${c.voice}</span>
+            </div>
+            <div class="flex-1 text-sm text-slate-100 font-deva">${c.text}</div>
+            <div class="flex items-center gap-2 shrink-0">
+              ${c.audioUrl ? `<audio controls src="${c.audioUrl}" class="h-8 w-40"></audio>` : ''}
+              <button data-render-id="${c.id}" class="px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 text-xs font-medium transition">Generate</button>
+            </div>
+          </div>`;
+      }).join('');
+
+      el.querySelectorAll('[data-render-id]').forEach(btn => {
+        btn.addEventListener('click', () => renderSingle(parseInt(btn.dataset.renderId, 10)));
+      });
+    }
+
+    async function parseScript(silent = false) {
+      const srt = document.getElementById('srtInput').value;
+      const resp = await fetch('/api/parse', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ srt })
+      });
+      const data = await resp.json();
+      cues = data.cues;
+      const nextSp = {};
+      Object.entries(data.speakers).forEach(([name, defaults]) => {
+        nextSp[name] = speakers[name] ? speakers[name] : defaults;
+      });
+      speakers = nextSp;
+      renderSpeakers();
+      renderCues();
+      if (!silent) log(`Detected ${Object.keys(speakers).length} speaker(s) across ${cues.length} cue(s).`);
+    }
+
+    async function renderSingle(id) {
+      const cue = cues.find(c => c.id === id);
+      if (!cue) return;
+      log(`Generating cue #${id} (${cue.voice})...`);
+      const resp = await fetch('/api/render-cue', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cue, speaker: speakers[cue.voice] || {}, auto_fit: document.getElementById('chkAutoFit').checked })
+      });
+      if (!resp.ok) { log(`Error: ${await resp.text()}`, false); return; }
+      const res = await resp.json();
+      cue.meta = res;
+      cue.audioUrl = `/api/cue-audio/${id}?t=${Date.now()}`;
+      renderCues();
+      log(`Cue #${id} ready (${res.duration_ms}ms, engine=${res.engine}) in ${res.gen_time_sec}s.`);
+    }
+
+    async function renderAll() {
+      const btn = document.getElementById('btnRenderAll');
+      btn.disabled = true; btn.textContent = 'Rendering...';
+      try {
+        log(`Synthesizing ${cues.length} cues & mixing Master Stereo WAV...`);
+        const resp = await fetch('/api/render-all', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ srt: document.getElementById('srtInput').value, speakers, auto_fit: document.getElementById('chkAutoFit').checked })
+        });
+        if (!resp.ok) throw new Error(await resp.text());
+        const data = await resp.json();
+        cues = data.cues.map(c => ({ ...c, audioUrl: `/api/cue-audio/${c.id}?t=${Date.now()}` }));
+        renderCues();
+        document.getElementById('masterAudio').src = `/api/download-master?t=${Date.now()}`;
+        document.getElementById('masterMeta').textContent = `Master WAV ready: ${(data.master.duration_ms/1000).toFixed(2)}s · ${data.master.sample_rate} Hz Stereo (${data.master.cues_mixed} cues)`;
+        switchTab('studio');
+        log(`Master WAV complete! Press Play or Download WAV.`);
+      } catch (e) {
+        log(`Render failed: ${e.message}`, false);
+      } finally {
+        btn.disabled = false; btn.textContent = 'Render All';
+      }
+    }
+
+    async function init() {
+      const resp = await fetch('/api/bootstrap');
+      const data = await resp.json();
+      voiceCatalog = data.voice_catalog;
+      const total = Object.keys(voiceCatalog).length;
+      document.getElementById('tabGallery').textContent = `Voice Gallery (${total})`;
+      document.getElementById('btnJumpGallery').textContent = `Browse All ${total} Voices →`;
+      document.getElementById('srtInput').value = data.sample_srt;
+      document.getElementById('backendStatus').textContent = `${total} Natural Zero-Key Voices · ${data.sample_rate}Hz`;
+      await parseScript(true);
+    }
+
+    document.getElementById('tabStudio').addEventListener('click', () => switchTab('studio'));
+    document.getElementById('tabGallery').addEventListener('click', () => switchTab('gallery'));
+    document.getElementById('btnJumpGallery').addEventListener('click', () => switchTab('gallery'));
+    document.getElementById('btnPreviewAll').addEventListener('click', previewAllFiltered);
+    document.getElementById('btnStopPreview').addEventListener('click', stopActivePreview);
+    document.getElementById('galleryFilters').querySelectorAll('.filter-chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        galleryFilter = btn.dataset.filter;
+        document.querySelectorAll('.filter-chip').forEach(b => {
+          b.className = b.dataset.filter === galleryFilter
+            ? 'filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-600 text-white'
+            : 'filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]';
+        });
+        renderVoiceGallery();
+      });
+    });
+
+    document.getElementById('srtInput').addEventListener('input', () => {
+      clearTimeout(parseTimer);
+      parseTimer = setTimeout(() => parseScript(true), 400);
+    });
+    document.getElementById('btnParse').addEventListener('click', () => parseScript(false));
+    document.getElementById('btnRenderAll').addEventListener('click', renderAll);
+    init();
+  </script>
+</body>
+</html>
+"""
+
+# -------------------------------------------------------------------------
+# 5. FastAPI Application Routes
+# -------------------------------------------------------------------------
+app = FastAPI(title="DialogVox Studio v3")
+
+class ParseReq(BaseModel):
+    srt: str
+
+class PreviewReq(BaseModel):
+    speaker_name: str
+    text: str
+    speaker: Dict[str, Any] = {}
+
+class CueReq(BaseModel):
+    cue: Dict[str, Any]
+    speaker: Dict[str, Any] = {}
+    auto_fit: bool = True
+
+class RenderAllReq(BaseModel):
+    srt: str
+    speakers: Dict[str, Any] = {}
+    auto_fit: bool = True
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return FRONTEND_HTML
+
+@app.get("/api/bootstrap")
+def bootstrap():
+    return {
+        "sample_rate": SAMPLE_RATE,
+        "voice_catalog": VOICE_CATALOG,
+        "sample_srt": USER_SAMPLE_SRT,
+    }
+
+@app.post("/api/parse")
+def api_parse(req: ParseReq):
+    cues = parse_srt_dialog(req.srt)
+    unique = list(dict.fromkeys(c["voice"] for c in cues))
+    sp_map = {}
+    for idx, name in enumerate(unique):
+        preset = DEFAULT_SPEAKER_PRESETS.get(name, {})
+        sp_map[name] = {
+            "voice_id": preset.get("voice_id", auto_assign_voice_id(name, idx)),
+            "speed": float(preset.get("speed", 1.0)),
+            "pitch_shift": float(preset.get("pitch_shift", 0.0)),
+            "pan": float(preset.get("pan", [-0.25, 0.0, 0.25, -0.45, 0.45][idx % 5])),
+            "gain": float(preset.get("gain", 1.0)),
+        }
+    return {"cues": cues, "speakers": sp_map}
+
+@app.post("/api/preview-voice")
+def api_preview_voice(req: PreviewReq):
+    sp = req.speaker
+    vid = str(sp.get("voice_id", "edge_madhur_natural"))
+    safe_id = re.sub(r"[^a-zA-Z0-9_]+", "_", vid)
+    preview_path = os.path.join(PREVIEWS_DIR, f"preview_{safe_id}.wav")
+    synthesize_cue(
+        cue_id=0,
+        text=req.text,
+        speaker_name=req.speaker_name,
+        voice_id=vid,
+        speed=float(sp.get("speed", 1.0)),
+        pitch_shift=float(sp.get("pitch_shift", 0.0)),
+        slot_ms=0,
+        auto_fit=False,
+        out_path=preview_path,
+    )
+    return FileResponse(preview_path, media_type="audio/wav", filename=f"preview_{safe_id}.wav")
+
+@app.post("/api/render-cue")
+def api_render_cue(req: CueReq):
+    c, sp = req.cue, req.speaker
+    slot_ms = max(250, int(c["end_ms"]) - int(c["start_ms"]))
+    return synthesize_cue(
+        cue_id=int(c["id"]),
+        text=str(c["text"]),
+        speaker_name=str(c["voice"]),
+        voice_id=str(sp.get("voice_id", "")),
+        speed=float(sp.get("speed", 1.0)),
+        pitch_shift=float(sp.get("pitch_shift", 0.0)),
+        slot_ms=slot_ms,
+        auto_fit=req.auto_fit,
+    )
+
+@app.post("/api/render-all")
+def api_render_all(req: RenderAllReq):
+    cues = parse_srt_dialog(req.srt)
+    if not cues:
+        raise HTTPException(status_code=400, detail="No valid SRT cues found.")
+    for c in cues:
+        sp = req.speakers.get(c["voice"], {})
+        slot_ms = max(250, c["end_ms"] - c["start_ms"])
+        c["meta"] = synthesize_cue(
+            cue_id=c["id"],
+            text=c["text"],
+            speaker_name=c["voice"],
+            voice_id=str(sp.get("voice_id", "")),
+            speed=float(sp.get("speed", 1.0)),
+            pitch_shift=float(sp.get("pitch_shift", 0.0)),
+            slot_ms=slot_ms,
+            auto_fit=req.auto_fit,
+        )
+    master = mix_master_wav(cues, speaker_cfg=req.speakers)
+    return {"cues": cues, "master": master}
+
+@app.get("/api/cue-audio/{cue_id}")
+def api_cue_audio(cue_id: int):
+    path = os.path.join(CUES_DIR, f"cue_{cue_id}.wav")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Cue audio not rendered yet.")
+    return FileResponse(path, media_type="audio/wav", filename=f"cue_{cue_id}.wav")
+
+@app.get("/api/download-master")
+def api_download_master():
+    if not os.path.exists(MASTER_WAV_PATH):
+        raise HTTPException(status_code=404, detail="Master WAV not rendered yet.")
+    return FileResponse(MASTER_WAV_PATH, media_type="audio/wav", filename="dialogvox_master.wav")
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("PORT", "10000"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
