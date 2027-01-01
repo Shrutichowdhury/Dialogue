@@ -29,5 +29,4 @@ files = [ \
 
 COPY app.py .
 
-EXPOSE 10000
-CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]
+# Auto-strip accidental markdown code fences if present at top/bottom of app.py
