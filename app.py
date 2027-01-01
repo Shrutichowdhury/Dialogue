@@ -231,12 +231,15 @@ def _synth_edge_raw(text: str, model_name: str, pitch_hz: str = "+0Hz", rate_pct
     try:
         async def _go():
             comm = edge_tts.Communicate(text, model_name, pitch=pitch_hz, rate=rate_pct)
-            await comm.save(tmp_mp3)
+            await asyncio.wait_for(comm.save(tmp_mp3), timeout=18.0)
         loop = asyncio.new_event_loop()
         try:
             loop.run_until_complete(_go())
         finally:
-            loop.close()
+            try:
+                loop.close()
+            except Exception:
+                pass
         wav, sr = librosa.load(tmp_mp3, sr=SAMPLE_RATE, mono=True)
         return wav.astype(np.float32), sr
     finally:
@@ -263,14 +266,14 @@ def _synth_piper_raw(text: str, model_key: str, speed: float = 1.0) -> tuple:
                 subprocess.run(
                     ["piper", "--model", info["onnx_path"], "--config", info["json_path"],
                      "--length_scale", str(length_scale), "--output_file", tmp_wav],
-                    input=text.encode("utf-8"), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                    input=text.encode("utf-8"), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45
                 )
         else:
             info = PIPER_BASE_MODELS[model_key]
             subprocess.run(
                 ["piper", "--model", info["onnx_path"], "--config", info["json_path"],
                  "--length_scale", str(length_scale), "--output_file", tmp_wav],
-                input=text.encode("utf-8"), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                input=text.encode("utf-8"), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45
             )
         wav, sr = sf.read(tmp_wav, dtype="float32")
         if wav.ndim > 1:
@@ -302,8 +305,11 @@ def _process_audio(wav: np.ndarray, sr: int, pitch_shift: float, slot_ms: int, a
     stretch = 1.0
     if auto_fit and slot_ms > 250 and raw_dur_ms > slot_ms * 1.03:
         stretch = min(max_stretch, raw_dur_ms / float(slot_ms))
-        if stretch > 1.02:
-            wav = librosa.effects.time_stretch(wav, rate=stretch)
+        if stretch > 1.02 and wav.size > int(0.15 * sr):
+            try:
+                wav = librosa.effects.time_stretch(wav, rate=stretch)
+            except Exception:
+                pass
     fade = min(len(wav) // 4, int(0.008 * sr))
     if fade > 0:
         wav[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
@@ -323,6 +329,18 @@ def synthesize_cue(
 ):
     if not voice_id or voice_id not in VOICE_CATALOG:
         voice_id = auto_assign_voice_id(speaker_name, 0)
+    clean_text = (text or "").strip()
+    if not clean_text or not re.search(r"[\w\u0900-\u097F]", clean_text):
+        dur_ms = max(200, min(1500, int(slot_ms or 300)))
+        silent = np.zeros(int(SAMPLE_RATE * dur_ms / 1000.0), dtype=np.float32)
+        target = out_path or os.path.join(CUES_DIR, f"cue_{cue_id}.wav")
+        sf.write(target, silent, SAMPLE_RATE, subtype="PCM_16")
+        return {
+            "cue_id": cue_id, "voice_id": voice_id, "engine": "silence",
+            "path": target, "raw_dur_ms": dur_ms, "duration_ms": dur_ms,
+            "stretch_factor": 1.0, "gen_time_sec": 0.01, "sample_rate": SAMPLE_RATE,
+        }
+    text = clean_text
     vcfg = VOICE_CATALOG[voice_id]
     t0 = time.time()
     fallback_used = False
@@ -577,7 +595,7 @@ def _run_background_job(job_id: str, cues: list, speakers: dict, auto_fit: bool)
 
             meta = None
             last_err = None
-            for attempt in range(2):
+            for attempt in range(1):
                 try:
                     meta = synthesize_cue(
                         cue_id=c["id"],
@@ -1015,7 +1033,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
         document.getElementById('progressElapsed').textContent = `Elapsed: ${fmtSec(elapsed)}`;
         if (progressTargetEndMs != null) {
           const rem = Math.max(0, (progressTargetEndMs - Date.now()) / 1000);
-          document.getElementById('progressEta').textContent = rem > 0.5 ? `Remaining: ~${fmtSec(rem)}` : 'Remaining: almost done...';
+          document.getElementById('progressEta').textContent = rem > 0.5 ? `Remaining: ~${fmtSec(rem)}` : (progressPct >= 90 ? 'Remaining: almost done...' : 'Remaining: processing cue...');
         }
       }, 250);
     }
@@ -1028,7 +1046,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       if (countLabel) document.getElementById('progressCount').textContent = countLabel;
       if (etaSec != null && isFinite(etaSec)) {
         progressTargetEndMs = Date.now() + Math.max(0, etaSec) * 1000;
-        document.getElementById('progressEta').textContent = etaSec > 0.5 ? `Remaining: ~${fmtSec(etaSec)}` : 'Remaining: almost done...';
+        document.getElementById('progressEta').textContent = etaSec > 0.5 ? `Remaining: ~${fmtSec(etaSec)}` : (progressPct >= 90 ? 'Remaining: almost done...' : 'Remaining: processing cue...');
       }
     }
 
@@ -1418,7 +1436,11 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
             startProgress(st.stage || 'Resuming background render...', `${st.completed || 0} / ${st.total || 0} cues`, st.eta_sec);
           }
           progressStartMs = Date.now() - (st.elapsed_sec || 0) * 1000;
-          updateProgress(st.percent, st.stage, `${st.completed || 0} / ${st.total || 0} cues`, st.eta_sec);
+          const staleSec = st.updated_at ? (Date.now() / 1000 - st.updated_at) : 0;
+          const stageMsg = staleSec > 35
+            ? `${st.stage} (slow response — ${Math.round(staleSec)}s, fallback active)`
+            : st.stage;
+          updateProgress(st.percent, stageMsg, `${st.completed || 0} / ${st.total || 0} cues`, st.eta_sec);
         } else if (st.status === 'completed') {
           stopJobPolling();
           activeJobId = null;
