@@ -3,6 +3,7 @@
 import gc
 import os
 import re
+import json
 import time
 import wave
 import asyncio
@@ -16,7 +17,7 @@ import numpy as np
 import soundfile as sf
 import librosa
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 # -------------------------------------------------------------------------
@@ -512,6 +513,15 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
     }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    @keyframes dv-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    .progress-bar-active {
+      background: linear-gradient(90deg, #0284c7 0%, #38bdf8 40%, #10b981 60%, #0284c7 100%);
+      background-size: 200% 100%;
+      animation: dv-shimmer 2.2s linear infinite;
+    }
   </style>
 </head>
 <body>
@@ -540,6 +550,32 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
 
   <!-- Main Workspace -->
   <main class="flex-1 w-full max-w-7xl mx-auto pt-3 sm:pt-4 space-y-3 sm:space-y-4 safe-main">
+
+    <!-- ======================= LIVE PROGRESS & ETA PANEL ======================= -->
+    <div id="progressPanel" class="hidden rounded-xl bg-[#101520] border border-sky-500/40 p-3 sm:p-3.5 space-y-2.5 shadow-lg">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span id="progressDot" class="w-2.5 h-2.5 rounded-full bg-sky-400 animate-pulse shrink-0"></span>
+          <span id="progressStage" class="text-xs sm:text-sm font-semibold text-white truncate">Preparing render...</span>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <span id="progressPercent" class="px-2.5 py-0.5 rounded-full text-xs sm:text-sm font-mono font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">0%</span>
+        </div>
+      </div>
+
+      <div class="w-full h-3 sm:h-3.5 rounded-full bg-[#090c12] border border-[#232e42] overflow-hidden">
+        <div id="progressBar" class="h-full w-0 rounded-full progress-bar-active transition-[width] duration-300 ease-out"></div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs font-mono">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300">
+          <span id="progressCount">0 / 0</span>
+          <span class="text-slate-500">·</span>
+          <span id="progressElapsed">Elapsed: 00:00</span>
+        </div>
+        <div id="progressEta" class="font-semibold text-amber-300">Remaining: calculating...</div>
+      </div>
+    </div>
 
     <!-- ======================= VOICE GALLERY VIEW ======================= -->
     <section id="viewGallery" class="hidden space-y-3 sm:space-y-4">
@@ -660,6 +696,85 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       const mil = String(ms % 1000).padStart(3,'0');
       return `${h}:${m}:${s},${mil}`;
     };
+
+    const fmtSec = (sec) => {
+      sec = Math.max(0, Math.round(sec));
+      const m = String(Math.floor(sec / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `${m}:${s}`;
+    };
+
+    let progressTick = null;
+    let progressStartMs = 0;
+    let progressTargetEndMs = null;
+    let progressPct = 0;
+
+    function startProgress(stage, totalLabel = '0 / 0', estSec = null) {
+      clearInterval(progressTick);
+      progressStartMs = Date.now();
+      progressTargetEndMs = estSec != null ? progressStartMs + estSec * 1000 : null;
+      progressPct = 0;
+      const panel = document.getElementById('progressPanel');
+      panel.classList.remove('hidden', 'border-emerald-500/40', 'border-rose-500/40');
+      panel.classList.add('border-sky-500/40');
+      document.getElementById('progressDot').className = 'w-2.5 h-2.5 rounded-full bg-sky-400 animate-pulse shrink-0';
+      document.getElementById('progressBar').className = 'h-full rounded-full progress-bar-active transition-[width] duration-300 ease-out';
+      document.getElementById('progressBar').style.width = '2%';
+      document.getElementById('progressPercent').textContent = '0%';
+      document.getElementById('progressPercent').className = 'px-2.5 py-0.5 rounded-full text-xs sm:text-sm font-mono font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40';
+      document.getElementById('progressStage').textContent = stage;
+      document.getElementById('progressCount').textContent = totalLabel;
+      document.getElementById('progressElapsed').textContent = 'Elapsed: 00:00';
+      document.getElementById('progressEta').textContent = estSec != null ? `Remaining: ~${fmtSec(estSec)}` : 'Remaining: estimating...';
+      document.getElementById('progressEta').className = 'font-semibold text-amber-300';
+
+      progressTick = setInterval(() => {
+        const elapsed = (Date.now() - progressStartMs) / 1000;
+        document.getElementById('progressElapsed').textContent = `Elapsed: ${fmtSec(elapsed)}`;
+        if (progressTargetEndMs != null) {
+          const rem = Math.max(0, (progressTargetEndMs - Date.now()) / 1000);
+          document.getElementById('progressEta').textContent = rem > 0.5 ? `Remaining: ~${fmtSec(rem)}` : 'Remaining: almost done...';
+        }
+      }, 250);
+    }
+
+    function updateProgress(pct, stage, countLabel, etaSec) {
+      progressPct = Math.max(0, Math.min(100, Math.round(pct)));
+      document.getElementById('progressBar').style.width = `${Math.max(2, progressPct)}%`;
+      document.getElementById('progressPercent').textContent = `${progressPct}%`;
+      if (stage) document.getElementById('progressStage').textContent = stage;
+      if (countLabel) document.getElementById('progressCount').textContent = countLabel;
+      if (etaSec != null && isFinite(etaSec)) {
+        progressTargetEndMs = Date.now() + Math.max(0, etaSec) * 1000;
+        document.getElementById('progressEta').textContent = etaSec > 0.5 ? `Remaining: ~${fmtSec(etaSec)}` : 'Remaining: almost done...';
+      }
+    }
+
+    function finishProgress(ok, stage, countLabel = null) {
+      clearInterval(progressTick);
+      progressTick = null;
+      const elapsed = (Date.now() - progressStartMs) / 1000;
+      const panel = document.getElementById('progressPanel');
+      panel.classList.remove('border-sky-500/40', 'border-emerald-500/40', 'border-rose-500/40');
+      panel.classList.add(ok ? 'border-emerald-500/40' : 'border-rose-500/40');
+      document.getElementById('progressDot').className = ok
+        ? 'w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0'
+        : 'w-2.5 h-2.5 rounded-full bg-rose-400 shrink-0';
+      const bar = document.getElementById('progressBar');
+      bar.className = ok
+        ? 'h-full rounded-full bg-emerald-500 transition-[width] duration-300 ease-out'
+        : 'h-full rounded-full bg-rose-500 transition-[width] duration-300 ease-out';
+      bar.style.width = ok ? '100%' : `${Math.max(5, progressPct)}%`;
+      document.getElementById('progressPercent').textContent = ok ? '100%' : `${progressPct}%`;
+      document.getElementById('progressPercent').className = ok
+        ? 'px-2.5 py-0.5 rounded-full text-xs sm:text-sm font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+        : 'px-2.5 py-0.5 rounded-full text-xs sm:text-sm font-mono font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40';
+      document.getElementById('progressStage').textContent = stage;
+      if (countLabel) document.getElementById('progressCount').textContent = countLabel;
+      document.getElementById('progressElapsed').textContent = `Elapsed: ${fmtSec(elapsed)}`;
+      document.getElementById('progressEta').textContent = ok ? 'Remaining: 00:00 · Complete' : 'Stopped due to error';
+      document.getElementById('progressEta').className = ok ? 'font-semibold text-emerald-300' : 'font-semibold text-rose-300';
+    }
 
     function switchTab(tab) {
       const isGallery = tab === 'gallery';
@@ -802,10 +917,23 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       stopActivePreview();
       sequentialPlay = true;
       const ids = getFilteredVoiceEntries().map(([id]) => id);
+      if (!ids.length) return;
+      startProgress(`Auditioning voices...`, `0 / ${ids.length} voices`, ids.length * 4);
       let idx = 0;
       const next = () => {
-        if (!sequentialPlay || idx >= ids.length) { sequentialPlay = false; return; }
+        if (!sequentialPlay) {
+          finishProgress(true, 'Voice preview stopped', `${idx} / ${ids.length} voices`);
+          return;
+        }
+        if (idx >= ids.length) {
+          sequentialPlay = false;
+          finishProgress(true, 'All filtered voices previewed', `${ids.length} / ${ids.length} voices`);
+          return;
+        }
         const vid = ids[idx++];
+        const pct = Math.round(((idx - 1) / ids.length) * 100);
+        const eta = (ids.length - idx + 1) * 4;
+        updateProgress(pct, `Previewing ${voiceCatalog[vid]?.label || vid}...`, `${idx} / ${ids.length} voices`, eta);
         playGalleryVoice(vid, document.querySelector(`[data-gplay="${vid}"]`), () => setTimeout(next, 280));
       };
       next();
@@ -966,25 +1094,72 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
 
     async function renderAll() {
       const btn = document.getElementById('btnRenderAll');
-      btn.disabled = true; btn.textContent = 'Rendering...';
+      const totalEst = Math.max(1, cues.length);
+      btn.disabled = true;
+      btn.textContent = '0%';
+      startProgress(`Starting render (${totalEst} cues)...`, `0 / ${totalEst} cues`, totalEst * 3 + 2);
       try {
-        log(`Synthesizing ${cues.length} cues & mixing Master Stereo WAV...`);
-        const resp = await fetch('/api/render-all', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
+        log(`Synthesizing ${totalEst} cues with live progress...`);
+        const resp = await fetch('/api/render-all-stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ srt: document.getElementById('srtInput').value, speakers, auto_fit: document.getElementById('chkAutoFit').checked })
         });
         if (!resp.ok) throw new Error(await resp.text());
-        const data = await resp.json();
-        cues = data.cues.map(c => ({ ...c, audioUrl: `/api/cue-audio/${c.id}?t=${Date.now()}` }));
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalData = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const evt = JSON.parse(line);
+            if (evt.type === 'start') {
+              updateProgress(2, `Synthesizing ${evt.total} dialogue cues...`, `0 / ${evt.total} cues`, evt.eta_sec);
+            } else if (evt.type === 'cue_start') {
+              btn.textContent = `${evt.percent}%`;
+              updateProgress(evt.percent, `Generating cue #${evt.index} (${evt.voice})...`, `${evt.index - 1} / ${evt.total} cues`, evt.eta_sec);
+            } else if (evt.type === 'cue_done') {
+              btn.textContent = `${evt.percent}%`;
+              const target = cues.find(c => c.id === evt.cue.id);
+              if (target) {
+                target.meta = evt.cue.meta;
+                target.audioUrl = `/api/cue-audio/${evt.cue.id}?t=${Date.now()}`;
+                renderCues();
+              }
+              updateProgress(evt.percent, `Completed cue #${evt.index} (${evt.cue.voice})`, `${evt.index} / ${evt.total} cues`, evt.eta_sec);
+            } else if (evt.type === 'mixing') {
+              btn.textContent = `${evt.percent}%`;
+              updateProgress(evt.percent, 'Mixing Master Stereo WAV...', `${evt.total} / ${evt.total} cues`, evt.eta_sec);
+            } else if (evt.type === 'done') {
+              finalData = evt;
+            } else if (evt.type === 'error') {
+              throw new Error(evt.detail || 'Render failed');
+            }
+          }
+        }
+
+        if (!finalData) throw new Error('Stream ended before completion.');
+        cues = finalData.cues.map(c => ({ ...c, audioUrl: `/api/cue-audio/${c.id}?t=${Date.now()}` }));
         renderCues();
         document.getElementById('masterAudio').src = `/api/download-master?t=${Date.now()}`;
-        document.getElementById('masterMeta').textContent = `Master WAV ready: ${(data.master.duration_ms/1000).toFixed(2)}s · ${data.master.sample_rate} Hz Stereo (${data.master.cues_mixed} cues)`;
+        document.getElementById('masterMeta').textContent = `Master WAV ready: ${(finalData.master.duration_ms/1000).toFixed(2)}s · ${finalData.master.sample_rate} Hz Stereo (${finalData.master.cues_mixed} cues)`;
         switchTab('studio');
-        log(`Master WAV complete! Press Play or Download WAV.`);
+        finishProgress(true, 'Master Stereo WAV ready!', `${finalData.cues.length} / ${finalData.cues.length} cues`);
+        log(`Master WAV complete in ${finalData.elapsed_sec.toFixed(1)}s! Press Play or Download WAV.`);
       } catch (e) {
+        finishProgress(false, `Render failed: ${e.message}`);
         log(`Render failed: ${e.message}`, false);
       } finally {
-        btn.disabled = false; btn.textContent = 'Render All';
+        btn.disabled = false;
+        btn.textContent = 'Render All';
       }
     }
 
@@ -1138,6 +1313,97 @@ def api_render_all(req: RenderAllReq):
         )
     master = mix_master_wav(cues, speaker_cfg=req.speakers)
     return {"cues": cues, "master": master}
+
+@app.post("/api/render-all-stream")
+def api_render_all_stream(req: RenderAllReq):
+    cues = parse_srt_dialog(req.srt)
+    if not cues:
+        raise HTTPException(status_code=400, detail="No valid SRT cues found.")
+
+    def gen():
+        t_start = time.time()
+        total = len(cues)
+        est_per_cue = 3.0
+        yield json.dumps({
+            "type": "start",
+            "total": total,
+            "percent": 2,
+            "elapsed_sec": 0.0,
+            "eta_sec": round(total * est_per_cue + 2.0, 1),
+        }) + "\n"
+
+        durations = []
+        try:
+            for idx, c in enumerate(cues, start=1):
+                elapsed = time.time() - t_start
+                avg = (sum(durations) / len(durations)) if durations else est_per_cue
+                eta_before = (total - idx + 1) * avg + 2.0
+                pct_start = int(((idx - 1) / total) * 90)
+                yield json.dumps({
+                    "type": "cue_start",
+                    "index": idx,
+                    "total": total,
+                    "voice": c["voice"],
+                    "percent": max(2, pct_start),
+                    "elapsed_sec": round(elapsed, 2),
+                    "eta_sec": round(eta_before, 1),
+                }) + "\n"
+
+                c_t0 = time.time()
+                sp = req.speakers.get(c["voice"], {})
+                slot_ms = max(250, c["end_ms"] - c["start_ms"])
+                c["meta"] = synthesize_cue(
+                    cue_id=c["id"],
+                    text=c["text"],
+                    speaker_name=c["voice"],
+                    voice_id=str(sp.get("voice_id", "")),
+                    speed=float(sp.get("speed", 1.0)),
+                    pitch_shift=float(sp.get("pitch_shift", 0.0)),
+                    slot_ms=slot_ms,
+                    auto_fit=req.auto_fit,
+                )
+                durations.append(max(0.2, time.time() - c_t0))
+                avg = sum(durations) / len(durations)
+                eta_after = (total - idx) * avg + 2.0
+                pct_done = int((idx / total) * 90)
+                yield json.dumps({
+                    "type": "cue_done",
+                    "index": idx,
+                    "total": total,
+                    "cue": c,
+                    "percent": pct_done,
+                    "elapsed_sec": round(time.time() - t_start, 2),
+                    "eta_sec": round(eta_after, 1),
+                }) + "\n"
+
+            yield json.dumps({
+                "type": "mixing",
+                "total": total,
+                "percent": 94,
+                "elapsed_sec": round(time.time() - t_start, 2),
+                "eta_sec": 2.0,
+            }) + "\n"
+
+            master = mix_master_wav(cues, speaker_cfg=req.speakers)
+            yield json.dumps({
+                "type": "done",
+                "percent": 100,
+                "cues": cues,
+                "master": master,
+                "elapsed_sec": round(time.time() - t_start, 2),
+                "eta_sec": 0.0,
+            }) + "\n"
+        except Exception as e:
+            yield json.dumps({
+                "type": "error",
+                "detail": str(e),
+            }) + "\n"
+
+    return StreamingResponse(
+        gen(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 @app.get("/api/cue-audio/{cue_id}")
 def api_cue_audio(cue_id: int):
