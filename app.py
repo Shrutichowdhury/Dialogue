@@ -1,4 +1,5 @@
-"""DialogVox Studio v3 — Render Free-Tier Ready Standalone Server (Zero API Keys)."""
+```python
+"""DialogVox Studio v3 — Fully Responsive (All OS & Screen Sizes) Render Free-Tier Server."""
 import gc
 import os
 import re
@@ -403,118 +404,226 @@ def mix_master_wav(cues: list, speaker_cfg: dict = None, out_path: str = MASTER_
     }
 
 # -------------------------------------------------------------------------
-# 4. Embedded DialogVox Studio v3 Frontend
+# 4. Fully Responsive Cross-OS / All-Screen Frontend (320px -> 4K)
 # -------------------------------------------------------------------------
 FRONTEND_HTML = r"""<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DialogVox Studio v3 — Natural Voice Gallery</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#101520" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="color-scheme" content="dark" />
+  <title>DialogVox Studio v3 — SRT to Multi-Voice</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
-    body { background: #090c12; color: #e6ecf5; font-family: 'Inter', 'Noto Sans Devanagari', sans-serif; }
-    .font-mono { font-family: 'JetBrains Mono', monospace; }
-    .font-deva { font-family: 'Noto Sans Devanagari', 'Inter', sans-serif; }
-    input[type="range"] { accent-color: #38bdf8; }
-    .voice-card-playing { border-color: #34d399 !important; box-shadow: 0 0 0 1px rgba(52,211,153,0.45), 0 0 20px rgba(16,185,129,0.18); }
+    :root {
+      color-scheme: dark;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+    }
+    *, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      max-width: 100vw;
+      overflow-x: hidden;
+      background: #090c12;
+      color: #e6ecf5;
+      font-family: 'Inter', 'Noto Sans Devanagari', 'Nirmala UI', 'Kohinoor Devanagari', 'Mangal', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+    body {
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+    .font-mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .font-deva { font-family: 'Noto Sans Devanagari', 'Nirmala UI', 'Kohinoor Devanagari', 'Mangal', 'Inter', sans-serif; }
+    .safe-header {
+      padding-top: var(--safe-top);
+      padding-left: var(--safe-left);
+      padding-right: var(--safe-right);
+    }
+    .safe-main {
+      padding-left: max(0.75rem, var(--safe-left));
+      padding-right: max(0.75rem, var(--safe-right));
+      padding-bottom: calc(1rem + var(--safe-bottom));
+    }
+    @media (min-width: 640px) {
+      .safe-main {
+        padding-left: max(1.25rem, var(--safe-left));
+        padding-right: max(1.25rem, var(--safe-right));
+      }
+    }
+    /* Prevent iOS Safari auto-zoom on inputs < 16px */
+    @media (max-width: 639px) {
+      textarea, input[type="text"], select {
+        font-size: 16px !important;
+      }
+    }
+    /* Cross-browser styled range sliders (Chrome, Edge, Safari, Firefox) */
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: #232e42;
+      outline: none;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #38bdf8;
+      border: 2px solid #090c12;
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #38bdf8;
+      border: 2px solid #090c12;
+    }
+    /* Native scrollbar polish */
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: #0d111a; }
+    ::-webkit-scrollbar-thumb { background: #26334a; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #364766; }
+    /* Audio control sizing across OSes */
+    audio { width: 100%; max-width: 100%; height: 38px; color-scheme: dark; }
+    .voice-card-playing {
+      border-color: #34d399 !important;
+      box-shadow: 0 0 0 1px rgba(52,211,153,0.45), 0 0 20px rgba(16,185,129,0.18);
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
   </style>
 </head>
-<body class="min-h-screen flex flex-col">
-  <header class="sticky top-0 z-30 bg-[#101520]/95 backdrop-blur border-b border-[#232e42]">
-    <div class="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+<body>
+  <!-- Sticky Responsive Header (Mobile stacked / Desktop single-row) -->
+  <header class="sticky top-0 z-30 bg-[#101520]/95 backdrop-blur border-b border-[#232e42] safe-header">
+    <div class="max-w-7xl mx-auto px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+      <!-- Brand -->
       <div class="flex items-center gap-2.5 min-w-0">
-        <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center font-bold text-white text-sm shrink-0">DV</div>
-        <div class="truncate">
-          <h1 class="text-sm font-semibold text-white leading-none">DialogVox Studio v3</h1>
-          <p class="text-[11px] text-emerald-400 mt-0.5 font-mono truncate" id="backendStatus">16 Natural Zero-Key Voices · Audition Gallery</p>
+        <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center font-bold text-white text-sm shrink-0 shadow-md shadow-emerald-500/20">DV</div>
+        <div class="min-w-0">
+          <h1 class="text-sm sm:text-base font-semibold text-white leading-tight truncate">DialogVox Studio v3</h1>
+          <p class="text-[11px] text-emerald-400 font-mono truncate" id="backendStatus">16 Natural Zero-Key Voices · Audition Gallery</p>
         </div>
       </div>
-      <div class="flex items-center gap-2 shrink-0">
-        <button id="tabStudio" class="px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold transition">SRT Studio</button>
-        <button id="tabGallery" class="px-3 py-1.5 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] text-slate-200 border border-[#232e42] text-xs font-semibold transition">Voice Gallery (16)</button>
-        <button id="btnRenderAll" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition">Render All</button>
+
+      <!-- Desktop/Tablet Primary Actions -->
+      <div class="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+        <div class="flex flex-1 sm:flex-none items-center gap-1 bg-[#090c12] p-1 rounded-lg border border-[#232e42]">
+          <button id="tabStudio" type="button" class="flex-1 sm:flex-none px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md bg-sky-600 text-white text-xs font-semibold transition whitespace-nowrap">SRT Studio</button>
+          <button id="tabGallery" type="button" class="flex-1 sm:flex-none px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md text-slate-300 hover:text-white text-xs font-semibold transition whitespace-nowrap">Voices (16)</button>
+        </div>
+        <button id="btnRenderAll" type="button" class="px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white text-xs font-semibold transition whitespace-nowrap shrink-0">Render All</button>
       </div>
     </div>
   </header>
 
-  <main class="flex-1 max-w-7xl w-full mx-auto px-4 py-4 space-y-4">
-    <section id="viewGallery" class="hidden space-y-4">
-      <div class="rounded-xl bg-[#101520] border border-[#232e42] p-4 space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 class="text-sm font-semibold text-white">Voice Audition Gallery</h2>
-            <p class="text-xs text-slate-400">Preview every natural voice with your own Hindi line and assign it straight to any SRT speaker.</p>
+  <!-- Main Workspace -->
+  <main class="flex-1 w-full max-w-7xl mx-auto pt-3 sm:pt-4 space-y-3 sm:space-y-4 safe-main">
+
+    <!-- ======================= VOICE GALLERY VIEW ======================= -->
+    <section id="viewGallery" class="hidden space-y-3 sm:space-y-4">
+      <div class="rounded-xl bg-[#101520] border border-[#232e42] p-3 sm:p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div class="min-w-0">
+            <h2 class="text-sm sm:text-base font-semibold text-white">Voice Audition Gallery</h2>
+            <p class="text-xs text-slate-400">Preview every voice with your own Hindi line and assign it straight to any SRT speaker.</p>
           </div>
-          <div class="flex items-center gap-2">
-            <button id="btnPreviewAll" class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition">Preview All</button>
-            <button id="btnStopPreview" class="px-3 py-1.5 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] border border-[#232e42] text-slate-300 text-xs font-semibold transition">Stop</button>
+          <div class="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+            <button id="btnPreviewAll" type="button" class="flex-1 sm:flex-none px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition">Preview All</button>
+            <button id="btnStopPreview" type="button" class="flex-1 sm:flex-none px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] border border-[#232e42] text-slate-200 text-xs font-semibold transition">Stop</button>
           </div>
         </div>
-        <div class="flex flex-col sm:flex-row gap-2.5">
+
+        <div class="flex flex-col lg:flex-row gap-2.5">
           <input id="gallerySampleText" type="text"
             value="नमस्ते! क्या तुमने दरवाज़ा बंद कर दिया? हमें अब आगे बढ़ना चाहिए।"
-            class="flex-1 bg-[#090c12] border border-[#232e42] rounded-lg px-3 py-2 text-sm text-slate-100 font-deva focus:outline-none focus:border-sky-500"
-            placeholder="Type any Hindi or Hinglish sentence to test all voices..." />
-          <div class="flex flex-wrap items-center gap-1.5" id="galleryFilters">
-            <button data-filter="all" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-600 text-white">All</button>
-            <button data-filter="M" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]">Male</button>
-            <button data-filter="F" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]">Female</button>
-            <button data-filter="edge" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]">Edge Neural</button>
-            <button data-filter="piper" class="filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]">Offline Piper</button>
+            class="w-full lg:flex-1 bg-[#090c12] border border-[#232e42] rounded-lg px-3 py-2.5 sm:py-2 text-sm text-slate-100 font-deva focus:outline-none focus:border-sky-500"
+            placeholder="Type any Hindi or Hinglish sentence to test..." />
+          <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 shrink-0" id="galleryFilters">
+            <button type="button" data-filter="all" class="filter-chip px-3 py-2 sm:py-1.5 rounded-lg text-xs font-medium bg-sky-600 text-white whitespace-nowrap shrink-0">All</button>
+            <button type="button" data-filter="M" class="filter-chip px-3 py-2 sm:py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42] whitespace-nowrap shrink-0">Male</button>
+            <button type="button" data-filter="F" class="filter-chip px-3 py-2 sm:py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42] whitespace-nowrap shrink-0">Female</button>
+            <button type="button" data-filter="edge" class="filter-chip px-3 py-2 sm:py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42] whitespace-nowrap shrink-0">Edge Neural</button>
+            <button type="button" data-filter="piper" class="filter-chip px-3 py-2 sm:py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42] whitespace-nowrap shrink-0">Offline Piper</button>
           </div>
         </div>
       </div>
-      <div id="voiceGalleryGrid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"></div>
+
+      <div id="voiceGalleryGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3"></div>
     </section>
 
-    <section id="viewStudio" class="space-y-4">
-      <div class="rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div class="space-y-0.5">
-          <div class="text-xs font-semibold uppercase tracking-wider text-slate-300">Master Stereo Mixdown</div>
-          <div id="masterMeta" class="text-[11px] text-slate-400 font-mono">Paste any SRT below — speakers are detected automatically so you can assign a voice to each one.</div>
+    <!-- ======================= SRT STUDIO VIEW ======================= -->
+    <section id="viewStudio" class="space-y-3 sm:space-y-4">
+      <!-- Master Stereo Player -->
+      <div class="rounded-xl bg-[#101520] border border-[#232e42] p-3 sm:p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div class="space-y-0.5 min-w-0">
+          <div class="text-xs font-semibold uppercase tracking-wider text-slate-200">Master Stereo Mixdown</div>
+          <div id="masterMeta" class="text-[11px] text-slate-400 font-mono leading-snug">Paste any SRT below — speakers are detected automatically so you can assign a voice to each one.</div>
         </div>
-        <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <audio id="masterAudio" controls class="h-9 flex-1 sm:w-80"></audio>
-          <a id="btnDownload" href="/api/download-master" download="dialogvox_master.wav" class="px-3 py-2 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] border border-emerald-500/40 text-emerald-300 text-xs font-semibold transition shrink-0">Download WAV</a>
+        <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full md:w-auto md:min-w-[380px] lg:min-w-[440px]">
+          <div class="flex-1 min-w-0"><audio id="masterAudio" controls></audio></div>
+          <a id="btnDownload" href="/api/download-master" download="dialogvox_master.wav"
+            class="px-3.5 py-2 min-h-[40px] sm:min-h-[38px] rounded-lg bg-[#161d2b] hover:bg-[#1e283a] border border-emerald-500/40 text-emerald-300 text-xs font-semibold transition flex items-center justify-center whitespace-nowrap shrink-0">Download WAV</a>
         </div>
       </div>
 
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div class="lg:col-span-5 rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-col gap-2.5">
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200">Paste Any SRT Script</h2>
-              <span class="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">Auto-detect</span>
+      <!-- Main Responsive Split: SRT Input + Speaker Cast -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 sm:gap-4">
+        <div class="lg:col-span-5 rounded-xl bg-[#101520] border border-[#232e42] p-3 sm:p-3.5 flex flex-col gap-2.5 min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200 truncate">Paste Any SRT Script</h2>
+              <span class="hidden sm:inline-flex px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">Auto-detect</span>
             </div>
-            <button id="btnParse" class="px-2.5 py-1 rounded-md bg-sky-600/25 hover:bg-sky-600/40 text-xs text-sky-200 font-medium border border-sky-500/40 transition">Detect Speakers</button>
+            <button id="btnParse" type="button" class="px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md bg-sky-600/25 hover:bg-sky-600/40 text-xs text-sky-200 font-medium border border-sky-500/40 transition whitespace-nowrap">Detect Speakers</button>
           </div>
           <textarea id="srtInput" spellcheck="false"
-            class="w-full h-72 bg-[#090c12] border border-[#232e42] rounded-lg p-3 font-mono font-deva text-xs leading-relaxed text-slate-200 focus:outline-none focus:border-sky-500"></textarea>
+            class="w-full h-56 sm:h-72 lg:h-80 bg-[#090c12] border border-[#232e42] rounded-lg p-3 font-mono font-deva text-xs leading-relaxed text-slate-200 focus:outline-none focus:border-sky-500 resize-y"></textarea>
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input id="chkAutoFit" type="checkbox" checked class="rounded bg-[#090c12] border-[#232e42]" />
+            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none min-h-[32px]">
+              <input id="chkAutoFit" type="checkbox" checked class="w-4 h-4 rounded bg-[#090c12] border-[#232e42] accent-sky-500" />
               <span>Auto-fit clip duration to SRT slot</span>
             </label>
             <span id="summaryPill" class="text-[11px] font-mono text-sky-300">0 speakers · 0 cues</span>
           </div>
         </div>
 
-        <div class="lg:col-span-7 rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-col gap-2.5">
-          <div class="flex items-center justify-between gap-2">
-            <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200">Detected Speakers — Assign a Voice to Each</h2>
+        <div class="lg:col-span-7 rounded-xl bg-[#101520] border border-[#232e42] p-3 sm:p-3.5 flex flex-col gap-2.5 min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200">Detected Speakers</h2>
             <div class="flex items-center gap-2">
-              <button id="btnJumpGallery" class="text-[11px] text-sky-300 hover:underline">Browse All 16 Voices →</button>
-              <span id="speakerCountPill" class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">0 detected</span>
+              <button id="btnJumpGallery" type="button" class="text-[11px] text-sky-300 hover:underline whitespace-nowrap">Browse All 16 →</button>
+              <span id="speakerCountPill" class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30 whitespace-nowrap">0 detected</span>
             </div>
           </div>
-          <div id="speakerGrid" class="space-y-2.5 max-h-80 overflow-y-auto pr-1"></div>
+          <div id="speakerGrid" class="space-y-2.5 lg:max-h-[380px] lg:overflow-y-auto lg:pr-1"></div>
         </div>
       </div>
 
+      <!-- Cue Sheet -->
       <div class="rounded-xl bg-[#101520] border border-[#232e42] overflow-hidden">
-        <div class="px-3.5 py-2.5 border-b border-[#232e42] flex items-center justify-between">
+        <div class="px-3 sm:px-3.5 py-2.5 border-b border-[#232e42] flex items-center justify-between gap-2">
           <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-200">Dialogue Cue Sheet</h2>
           <span id="cueCountBadge" class="text-[11px] font-mono text-slate-400">0 cues</span>
         </div>
@@ -522,7 +631,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <div id="statusLog" class="rounded-xl bg-[#0b0f17] border border-[#232e42] px-3.5 py-2 text-xs font-mono text-slate-400">Ready.</div>
+    <div id="statusLog" class="rounded-xl bg-[#0b0f17] border border-[#232e42] px-3.5 py-2.5 text-xs font-mono text-slate-400 break-words">Ready.</div>
   </main>
 
   <script>
@@ -540,7 +649,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
     const log = (msg, ok = true) => {
       const el = document.getElementById('statusLog');
       el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
-      el.className = `rounded-xl bg-[#0b0f17] border border-[#232e42] px-3.5 py-2 text-xs font-mono ${ok ? 'text-emerald-300' : 'text-rose-300'}`;
+      el.className = `rounded-xl bg-[#0b0f17] border border-[#232e42] px-3.5 py-2.5 text-xs font-mono break-words ${ok ? 'text-emerald-300' : 'text-rose-300'}`;
     };
 
     const msToSrt = (ms) => {
@@ -557,11 +666,11 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       document.getElementById('viewStudio').classList.toggle('hidden', isGallery);
       document.getElementById('viewGallery').classList.toggle('hidden', !isGallery);
       document.getElementById('tabStudio').className = isGallery
-        ? 'px-3 py-1.5 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] text-slate-200 border border-[#232e42] text-xs font-semibold transition'
-        : 'px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold transition';
+        ? 'flex-1 sm:flex-none px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md text-slate-300 hover:text-white text-xs font-semibold transition whitespace-nowrap'
+        : 'flex-1 sm:flex-none px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md bg-sky-600 text-white text-xs font-semibold transition whitespace-nowrap';
       document.getElementById('tabGallery').className = isGallery
-        ? 'px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold transition'
-        : 'px-3 py-1.5 rounded-lg bg-[#161d2b] hover:bg-[#1e283a] text-slate-200 border border-[#232e42] text-xs font-semibold transition';
+        ? 'flex-1 sm:flex-none px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md bg-sky-600 text-white text-xs font-semibold transition whitespace-nowrap'
+        : 'flex-1 sm:flex-none px-3 py-1.5 min-h-[36px] sm:min-h-0 rounded-md text-slate-300 hover:text-white text-xs font-semibold transition whitespace-nowrap';
       if (isGallery) renderVoiceGallery();
     }
 
@@ -611,19 +720,19 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
           : `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">Male</span>`;
         const isPlaying = activeVoiceId === id;
         return `
-        <div data-vcard="${id}" class="rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-col justify-between gap-3 transition ${isPlaying ? 'voice-card-playing' : ''}">
-          <div class="space-y-1.5">
-            <div class="text-sm font-semibold text-white leading-snug">${v.label}</div>
+        <div data-vcard="${id}" class="rounded-xl bg-[#101520] border border-[#232e42] p-3.5 flex flex-col justify-between gap-3 transition min-w-0 ${isPlaying ? 'voice-card-playing' : ''}">
+          <div class="space-y-1.5 min-w-0">
+            <div class="text-sm font-semibold text-white leading-snug break-words">${v.label}</div>
             <div class="flex flex-wrap items-center gap-1.5">
               ${engineBadge} ${genderBadge}
               <span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-700/40 text-slate-300 border border-slate-600/40">${v.tag || 'Preset'}</span>
             </div>
           </div>
-          <div class="flex items-center gap-2">
-            <button type="button" data-gplay="${id}" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition shrink-0">${isPlaying ? 'Playing...' : 'Preview'}</button>
+          <div class="flex flex-wrap sm:flex-nowrap items-center gap-2">
+            <button type="button" data-gplay="${id}" class="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition shrink-0">${isPlaying ? 'Playing...' : 'Preview'}</button>
             ${spNames.length ? `
-              <select data-gsel="${id}" class="flex-1 min-w-0 bg-[#090c12] border border-[#232e42] rounded-lg px-2 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-sky-500">${spOpts}</select>
-              <button type="button" data-gassign="${id}" class="px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 text-xs font-semibold shrink-0 transition">Assign</button>
+              <select data-gsel="${id}" class="flex-1 min-w-[90px] bg-[#090c12] border border-[#232e42] rounded-lg px-2 py-2 sm:py-1.5 text-xs text-slate-200 focus:outline-none focus:border-sky-500">${spOpts}</select>
+              <button type="button" data-gassign="${id}" class="px-2.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 text-xs font-semibold shrink-0 transition">Assign</button>
             ` : `<span class="text-[11px] text-slate-500">Parse SRT to assign</span>`}
           </div>
         </div>`;
@@ -704,7 +813,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
 
     function renderSpeakers() {
       const names = Object.keys(speakers);
-      document.getElementById('speakerCountPill').textContent = `${names.length} speaker${names.length === 1 ? '' : 's'} detected`;
+      document.getElementById('speakerCountPill').textContent = `${names.length} speaker${names.length === 1 ? '' : 's'}`;
       document.getElementById('summaryPill').textContent = `${names.length} speakers · ${cues.length} cues`;
       const el = document.getElementById('speakerGrid');
       if (!names.length) {
@@ -718,26 +827,28 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
         const cfg = speakers[name];
         const color = PALETTE[idx % PALETTE.length];
         return `
-        <div class="rounded-lg bg-[#161d2b] border border-[#232e42] p-2.5 space-y-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <div class="flex items-center gap-2 min-w-[115px]">
+        <div class="rounded-lg bg-[#161d2b] border border-[#232e42] p-3 space-y-2.5 min-w-0">
+          <div class="flex flex-col sm:flex-row sm:items-center gap-2">
+            <div class="flex items-center gap-2 min-w-0 sm:min-w-[125px] shrink-0">
               <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${color}"></span>
               <span class="text-xs font-semibold text-white truncate">${name}</span>
-              <span class="text-[10px] font-mono text-slate-400 bg-[#090c12] px-1.5 py-0.5 rounded border border-[#232e42]">${counts[name] || 0} line${counts[name]===1?'':'s'}</span>
+              <span class="text-[10px] font-mono text-slate-400 bg-[#090c12] px-1.5 py-0.5 rounded border border-[#232e42] shrink-0">${counts[name] || 0}</span>
             </div>
-            <select data-sp="${name}" data-k="voice_id" class="flex-1 min-w-[200px] bg-[#090c12] border border-[#232e42] rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-sky-500">
-              ${buildGroupedVoiceOptions(cfg.voice_id)}
-            </select>
-            <button type="button" data-preview-sp="${name}" class="px-2.5 py-1 rounded-md bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-medium shrink-0 transition">Test</button>
+            <div class="flex items-center gap-2 flex-1 min-w-0">
+              <select data-sp="${name}" data-k="voice_id" class="flex-1 min-w-0 bg-[#090c12] border border-[#232e42] rounded-md px-2 py-2 sm:py-1.5 text-xs text-slate-100 focus:outline-none focus:border-sky-500">
+                ${buildGroupedVoiceOptions(cfg.voice_id)}
+              </select>
+              <button type="button" data-preview-sp="${name}" class="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-md bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-medium shrink-0 transition">Test</button>
+            </div>
           </div>
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[10px] text-slate-300">
-            <label class="flex flex-col gap-1"><span>Speed <b class="font-mono text-sky-300">${cfg.speed.toFixed(2)}x</b></span>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px] sm:text-[10px] text-slate-300 pt-0.5">
+            <label class="flex flex-col gap-1.5"><span>Speed <b class="font-mono text-sky-300">${cfg.speed.toFixed(2)}x</b></span>
               <input type="range" min="0.7" max="1.4" step="0.05" value="${cfg.speed}" data-sp="${name}" data-k="speed" /></label>
-            <label class="flex flex-col gap-1"><span>Pitch <b class="font-mono text-sky-300">${cfg.pitch_shift >= 0 ? '+' : ''}${cfg.pitch_shift.toFixed(1)} st</b></span>
+            <label class="flex flex-col gap-1.5"><span>Pitch <b class="font-mono text-sky-300">${cfg.pitch_shift >= 0 ? '+' : ''}${cfg.pitch_shift.toFixed(1)} st</b></span>
               <input type="range" min="-3" max="3" step="0.2" value="${cfg.pitch_shift}" data-sp="${name}" data-k="pitch_shift" /></label>
-            <label class="flex flex-col gap-1"><span>Gain <b class="font-mono text-sky-300">${Math.round(cfg.gain*100)}%</b></span>
+            <label class="flex flex-col gap-1.5"><span>Gain <b class="font-mono text-sky-300">${Math.round(cfg.gain*100)}%</b></span>
               <input type="range" min="0.4" max="1.4" step="0.05" value="${cfg.gain}" data-sp="${name}" data-k="gain" /></label>
-            <label class="flex flex-col gap-1"><span>Pan <b class="font-mono text-sky-300">${cfg.pan === 0 ? 'C' : (cfg.pan < 0 ? 'L' : 'R') + Math.round(Math.abs(cfg.pan)*100)}</b></span>
+            <label class="flex flex-col gap-1.5"><span>Pan <b class="font-mono text-sky-300">${cfg.pan === 0 ? 'C' : (cfg.pan < 0 ? 'L' : 'R') + Math.round(Math.abs(cfg.pan)*100)}</b></span>
               <input type="range" min="-0.8" max="0.8" step="0.05" value="${cfg.pan}" data-sp="${name}" data-k="pan" /></label>
           </div>
         </div>`;
@@ -791,19 +902,25 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
         const color = PALETTE[Math.max(0, names.indexOf(c.voice)) % PALETTE.length];
         const slotSec = ((c.end_ms - c.start_ms) / 1000).toFixed(2);
         return `
-          <div class="p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
-            <div class="sm:w-48 shrink-0 font-mono text-[11px]">
-              <div class="text-sky-300">${msToSrt(c.start_ms)} → ${msToSrt(c.end_ms)}</div>
-              <div class="text-slate-400 mt-0.5">#${idx+1} · ${slotSec}s slot ${c.meta ? `· <span class="text-emerald-300">WAV ${(c.meta.duration_ms/1000).toFixed(2)}s</span>` : ''}</div>
+          <div class="p-3 sm:p-3.5 flex flex-col lg:flex-row lg:items-center gap-2.5 min-w-0">
+            <div class="flex flex-wrap items-center justify-between lg:justify-start gap-2 lg:w-52 shrink-0">
+              <div class="font-mono text-[11px]">
+                <div class="text-sky-300">${msToSrt(c.start_ms)} → ${msToSrt(c.end_ms)}</div>
+                <div class="text-slate-400 mt-0.5">#${idx+1} · ${slotSec}s slot ${c.meta ? `· <span class="text-emerald-300">WAV ${(c.meta.duration_ms/1000).toFixed(2)}s</span>` : ''}</div>
+              </div>
+              <div class="flex lg:hidden items-center gap-1.5">
+                <span class="w-2 h-2 rounded-full shrink-0" style="background:${color}"></span>
+                <span class="text-xs font-semibold text-white">${c.voice}</span>
+              </div>
             </div>
-            <div class="flex items-center gap-1.5 sm:w-28 shrink-0">
+            <div class="hidden lg:flex items-center gap-1.5 w-28 shrink-0">
               <span class="w-2 h-2 rounded-full shrink-0" style="background:${color}"></span>
               <span class="text-xs font-semibold text-white truncate">${c.voice}</span>
             </div>
-            <div class="flex-1 text-sm text-slate-100 font-deva">${c.text}</div>
-            <div class="flex items-center gap-2 shrink-0">
-              ${c.audioUrl ? `<audio controls src="${c.audioUrl}" class="h-8 w-40"></audio>` : ''}
-              <button data-render-id="${c.id}" class="px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 text-xs font-medium transition">Generate</button>
+            <div class="flex-1 min-w-0 text-sm text-slate-100 font-deva leading-relaxed break-words">${c.text}</div>
+            <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto shrink-0">
+              ${c.audioUrl ? `<div class="sm:w-44"><audio controls src="${c.audioUrl}"></audio></div>` : ''}
+              <button type="button" data-render-id="${c.id}" class="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 text-xs font-medium transition whitespace-nowrap">Generate</button>
             </div>
           </div>`;
       }).join('');
@@ -876,8 +993,8 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       const data = await resp.json();
       voiceCatalog = data.voice_catalog;
       const total = Object.keys(voiceCatalog).length;
-      document.getElementById('tabGallery').textContent = `Voice Gallery (${total})`;
-      document.getElementById('btnJumpGallery').textContent = `Browse All ${total} Voices →`;
+      document.getElementById('tabGallery').textContent = `Voices (${total})`;
+      document.getElementById('btnJumpGallery').textContent = `Browse All ${total} →`;
       document.getElementById('srtInput').value = data.sample_srt;
       document.getElementById('backendStatus').textContent = `${total} Natural Zero-Key Voices · ${data.sample_rate}Hz`;
       await parseScript(true);
@@ -893,8 +1010,8 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
         galleryFilter = btn.dataset.filter;
         document.querySelectorAll('.filter-chip').forEach(b => {
           b.className = b.dataset.filter === galleryFilter
-            ? 'filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-600 text-white'
-            : 'filter-chip px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42]';
+            ? 'filter-chip px-3 py-2 sm:py-1.5 rounded-lg text-xs font-medium bg-sky-600 text-white whitespace-nowrap shrink-0'
+            : 'filter-chip px-3 py-2 sm:py-1.5 rounded-lg text-xs font-medium bg-[#161d2b] text-slate-300 border border-[#232e42] whitespace-nowrap shrink-0';
         });
         renderVoiceGallery();
       });
@@ -1039,3 +1156,4 @@ if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", "10000"))
     uvicorn.run(app, host="0.0.0.0", port=port)
+```
